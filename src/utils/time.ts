@@ -53,8 +53,8 @@ export function getAlmatyDateParts(date: Date | string): {
   day: number;
   hour: number;
   minute: number;
-  weekday: number; // 0 = Sun, 6 = Sat
-  dateKey: string; // YYYY-MM-DD
+  weekday: number;
+  dateKey: string;
 } {
   const d = typeof date === 'string' ? new Date(date) : date;
   const formatter = new Intl.DateTimeFormat('en-CA', {
@@ -121,25 +121,21 @@ export function isEventWithinWindowHours(startsAt: string, endsAt: string, hours
   const s = new Date(startsAt).getTime();
   const e = new Date(endsAt).getTime();
   const windowEnd = nowMs + hours * 3600 * 1000;
-  // Live now or starting within the next 3 hours and not yet ended
   return e >= nowMs && s <= windowEnd;
 }
 
-export function matchesTimeline(startsAt: string, timeline: 'all' | 'today' | 'tomorrow' | 'weekend'): boolean {
-  if (timeline === 'all') return true;
-  const now = new Date();
-  const todayKey = getAlmatyDateParts(now).dateKey;
-  const tomorrowKey = getAlmatyDateParts(new Date(now.getTime() + 86400000)).dateKey;
-  const evParts = getAlmatyDateParts(startsAt);
+export function almatyTimelineRange(timeline: 'all' | 'today' | 'tomorrow' | 'weekend', now = new Date()) {
+  if (timeline === 'all') return {};
 
-  if (timeline === 'today') return evParts.dateKey === todayKey;
-  if (timeline === 'tomorrow') return evParts.dateKey === tomorrowKey;
-  if (timeline === 'weekend') {
-    const startMs = new Date(startsAt).getTime();
-    const diffDays = (startMs - now.getTime()) / 86400000;
-    return diffDays >= -0.5 && diffDays <= 7 && (evParts.weekday === 0 || evParts.weekday === 6);
-  }
-  return true;
+  const { dateKey, weekday } = getAlmatyDateParts(now);
+  const midnight = Date.parse(buildAlmatyIso(dateKey, '00:00'));
+  const dayMs = 86_400_000;
+  const offset = timeline === 'weekend' ? (weekday === 0 ? -1 : 6 - weekday) : timeline === 'tomorrow' ? 1 : 0;
+  const duration = timeline === 'weekend' ? 2 : 1;
+  return {
+    p_from: new Date(midnight + offset * dayMs).toISOString(),
+    p_until: new Date(midnight + (offset + duration) * dayMs).toISOString(),
+  };
 }
 
 export function toAlmatyInputValues(isoString: string): { date: string; startTime: string; endTime?: string } {
@@ -151,6 +147,5 @@ export function toAlmatyInputValues(isoString: string): { date: string; startTim
 }
 
 export function buildAlmatyIso(dateStr: string, timeStr: string): string {
-  // Asia/Almaty is UTC+05:00 permanently
   return `${dateStr}T${timeStr}:00+05:00`;
 }

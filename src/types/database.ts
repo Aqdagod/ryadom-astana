@@ -6,7 +6,7 @@ export type EventStatus =
   | 'published'
   | 'rejected'
   | 'cancelled'
-  | 'completed';
+  | 'archived';
 
 export type ReportReason =
   | 'spam'
@@ -38,7 +38,6 @@ export type ApiErrorCode =
   | 'SERVICE_UNAVAILABLE'
   | 'INTERNAL_ERROR';
 
-// RFC 9457 ProblemDetails-compatible API error contract
 export interface ApiError {
   type: string;
   title: string;
@@ -47,8 +46,8 @@ export interface ApiError {
   detail: string;
   traceId: string;
   timestamp: string;
-  // UI compatibility fields
   message: string;
+  retryAfter?: number;
   details?: Record<string, string>;
 }
 
@@ -57,23 +56,20 @@ export interface ApiResponse<T> {
   error: ApiError | null;
 }
 
-// === 11 Core Domain Entities (TZ v1.1 / Week 8 ER-model) ===
 
-// 1. User
-export interface User {
+export interface PublicAuthor {
   id: string;
-  telegram_id: string;
   name: string;
-  username?: string;
+  avatar_initials: string;
+}
+
+export interface User extends PublicAuthor {
+  telegram_id: string;
   role: UserRole;
   is_blocked: boolean;
-  avatar_initials: string;
-  bio_ru?: string;
-  bio_kz?: string;
   created_at: string;
 }
 
-// 2. Category
 export interface Category {
   id: string;
   slug: string;
@@ -84,9 +80,18 @@ export interface Category {
   bg_soft: string;
   text_color: string;
   is_active: boolean;
+  sort_order: number;
+  custom_icon: string | null;
 }
 
-// 3. Event
+export interface CategoryInput {
+  name_ru: string;
+  name_kz: string;
+  icon: string;
+  sort_order: number;
+  is_active: boolean;
+}
+
 export interface Event {
   id: string;
   title: string;
@@ -104,43 +109,37 @@ export interface Event {
   poster_url?: string;
   poster_gradient?: string;
   source_url?: string;
+  external_url?: string | null;
   is_auto_collected: boolean;
-  llm_confidence?: number;
   attendees_count: number;
-  views_count: number;
-  favorites_count: number;
   rejection_reason?: string;
+  previous_rejection_reason?: string;
+  was_moderated?: boolean;
   created_at: string;
-  updated_at: string;
+  updated_at?: string;
 }
 
-// 4. Moderation
 export interface Moderation {
   id: string;
   event_id: string;
   moderator_id: string;
-  action: 'approved' | 'rejected' | 'edited';
+  decision: 'approved' | 'rejected' | 'edited';
   reason?: string;
   created_at: string;
 }
 
-// 5. Attendance
 export interface Attendance {
-  id: string;
   event_id: string;
   user_id: string;
   created_at: string;
 }
 
-// 6. Favorite
 export interface Favorite {
-  id: string;
   event_id: string;
   user_id: string;
   created_at: string;
 }
 
-// 7. Subscription
 export interface Subscription {
   id: string;
   user_id: string;
@@ -149,43 +148,63 @@ export interface Subscription {
   created_at: string;
 }
 
-// 8. Report
 export interface Report {
   id: string;
   event_id: string;
   reporter_id: string;
   reason: ReportReason;
-  comment?: string;
+  comment?: string | null;
   status: ReportStatus;
+  resolved_by: string | null;
+  resolved_at?: string | null;
   created_at: string;
 }
 
-// 9. Source
+export type AuditAction = 'event_approved' | 'event_rejected' | 'event_unpublished' | 'event_edited' |
+  'report_resolved' | 'report_dismissed' | 'user_role_changed' | 'user_blocked' | 'user_unblocked' |
+  'category_created' | 'category_updated' | 'source_created' | 'source_updated';
+
+export interface AuditEntry {
+  id: string;
+  actor_id: string;
+  actor: { name: string } | null;
+  action: AuditAction;
+  target_id: string;
+  details: { title?: string; reason?: string; from?: UserRole; to?: UserRole };
+  created_at: string;
+}
+
+export interface AdminOverview {
+  users: number;
+  events: number;
+  published: number;
+  pending: number;
+  open_reports: number;
+  top_categories: { id: string; name_ru: string; name_kz: string; events: number }[];
+  imported_approval_rate: number | null;
+}
+
 export interface Source {
   id: string;
   name: string;
-  telegram_channel: string;
+  handle: string;
   is_active: boolean;
-  last_fetched_at: string;
-  events_collected_count: number;
+  last_fetched_at: string | null;
 }
 
-// 10. EventSource
 export interface EventSource {
   id: string;
   event_id: string;
   source_id: string;
-  external_post_id: string;
-  external_url: string;
-  raw_text?: string;
-  parsed_at: string;
+  original_url: string;
+  fetched_at: string;
 }
 
-// 11. Notification
 export interface Notification {
   id: string;
   user_id: string;
-  type: 'event_approved' | 'event_rejected' | 'event_cancelled' | 'new_from_subscription' | 'reminder';
+  type: 'event_approved' | 'event_rejected' | 'event_changed' | 'event_cancelled' |
+    'new_from_subscription' | 'reminder' | 'weekly_digest';
   title_ru: string;
   title_kz: string;
   body_ru: string;
@@ -195,16 +214,37 @@ export interface Notification {
   created_at: string;
 }
 
-// === DTOs & UI State Types ===
 
 export interface EventFilters {
   timeline: TimelineFilter;
   categoryIds: string[];
-  freeOnly: boolean;
+  price: 'all' | 'free' | 'paid';
+  minPrice?: number;
+  maxPrice?: number;
   radiusKm: number;
   search: string;
-  userLat?: number;
-  userLng?: number;
+  sort: 'time' | 'distance';
+}
+
+export type GeoPoint = [lat: number, lng: number];
+export type MapBounds = [west: number, south: number, east: number, north: number];
+export interface MapViewport {
+  center: GeoPoint;
+  zoom: number;
+  bounds: MapBounds;
+}
+
+export interface PublicEvent extends Event {
+  author: PublicAuthor;
+  category: Category;
+  distanceKm?: number;
+}
+
+export interface EventDuplicate {
+  id: string;
+  title: string;
+  starts_at: string;
+  distance_m: number;
 }
 
 export interface NearbyEventResult {
@@ -214,6 +254,8 @@ export interface NearbyEventResult {
 
 export interface EventDraftInput {
   id?: string;
+  creation_id?: string;
+  expected_updated_at?: string;
   title: string;
   description: string;
   category_id: string;
@@ -225,6 +267,8 @@ export interface EventDraftInput {
   district: string;
   price: number;
   poster_url?: string;
+  poster_file?: File;
+  external_url?: string;
   poster_gradient?: string;
 }
 
@@ -242,9 +286,16 @@ export type AppScreen =
   | 'system_states';
 
 export type PendingAuthAction =
-  | { type: 'attend'; eventId: string }
+  | { type: 'attend'; eventId: string; attending: boolean }
   | { type: 'favorite'; eventId: string }
   | { type: 'subscribe'; targetType: 'category' | 'author'; targetId: string }
-  | { type: 'report'; eventId: string }
+  | { type: 'report'; eventId: string; reason: ReportReason; comment: string; complete: (result: ReportSubmissionResult) => void }
   | { type: 'create_event' }
   | { type: 'navigate'; screen: AppScreen };
+
+export interface ReportSubmissionResult {
+  ok: boolean;
+  cancelled?: boolean;
+  duplicate?: boolean;
+  errorMessage?: string;
+}

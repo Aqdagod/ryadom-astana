@@ -1,5 +1,6 @@
+import { EventPoster } from './EventPoster';
 import React, { useState } from 'react';
-import { Category, Event, Subscription, User } from '../types/database';
+import { Category, Event, PublicAuthor, Subscription } from '../types/database';
 import { Lang, TRANSLATIONS } from '../i18n/translations';
 import { formatAlmatyDateTime } from '../utils/time';
 
@@ -7,7 +8,7 @@ interface MySavedScreenProps {
   lang: Lang;
   categories: Category[];
   events: Event[];
-  users: User[];
+  users: PublicAuthor[];
   favoriteEventIds: string[];
   attendingEventIds: string[];
   subscriptions: Subscription[];
@@ -47,18 +48,7 @@ export const MySavedScreen: React.FC<MySavedScreenProps> = ({
         onClick={() => onSelectEvent(ev.id)}
         className="flex gap-3 bg-white rounded-2xl p-3 border border-slate-100 shadow-sm cursor-pointer hover:border-indigo-200 transition"
       >
-        <div
-          className="w-16 h-16 rounded-xl flex-none grid place-items-center text-2xl text-white overflow-hidden"
-          style={{
-            background: ev.poster_gradient || 'linear-gradient(135deg,#4F46E5,#7C3AED)',
-          }}
-        >
-          {ev.poster_url ? (
-            <img src={ev.poster_url} alt={ev.title} className="w-full h-full object-cover" />
-          ) : (
-            cat?.icon || '📍'
-          )}
-        </div>
+        <EventPoster event={ev} category={cat} className="w-[92px] self-start rounded-xl shrink-0" />
         <div className="flex-1 min-w-0">
           <p className="text-sm font-semibold text-slate-900 truncate">{ev.title}</p>
           <p className="text-xs text-slate-500 mt-0.5 truncate">

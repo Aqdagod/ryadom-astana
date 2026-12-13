@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from 'react';
-import { Category, NearbyEventResult } from '../types/database';
+import { eventDistance, EventPoster } from './EventPoster';
+import { useEffect, useState } from 'react';
+import type { Category, GeoPoint, NearbyEventResult } from '../types/database';
 import { Lang, TRANSLATIONS } from '../i18n/translations';
-import { ASTANA_DISTRICTS, formatAlmatyDateTime, isEventLiveNow } from '../utils/time';
+import { ASTANA_DISTRICTS, formatAlmatyDateTime, isEventLiveNow, isWithinAstana } from '../utils/time';
+import { requestUserPosition } from '../utils/location';
 import { apiClient } from '../services/apiClient';
 import { NearbyEmptyState } from './SystemStates';
 
@@ -9,124 +11,93 @@ interface NearbyNowSheetProps {
   open: boolean;
   lang: Lang;
   categories: Category[];
-  userPosition: [number, number] | null;
-  onUpdatePosition: (coords: [number, number], label: string) => void;
+  userPosition: GeoPoint | null;
+  onUpdatePosition: (coords: GeoPoint) => void;
   onSelectEvent: (eventId: string) => void;
   onCreateEvent: () => void;
   onClose: () => void;
 }
 
-export const NearbyNowSheet: React.FC<NearbyNowSheetProps> = ({
-  open,
-  lang,
-  categories,
-  userPosition,
-  onUpdatePosition,
-  onSelectEvent,
-  onCreateEvent,
-  onClose,
-}) => {
-  const [geoStatus, setGeoStatus] = useState<'idle' | 'loading' | 'granted' | 'denied'>('idle');
+export function NearbyNowSheet({
+  open, lang, categories, userPosition, onUpdatePosition, onSelectEvent, onCreateEvent, onClose,
+}: NearbyNowSheetProps) {
+  const [geoStatus, setGeoStatus] = useState<'loading' | 'granted' | 'denied'>('loading');
+  const [districtId, setDistrictId] = useState<string | null>(null);
   const [radiusKm, setRadiusKm] = useState(5);
   const [results, setResults] = useState<NearbyEventResult[]>([]);
-  const [locationLabel, setLocationLabel] = useState('Астана');
-
+  const [searchStatus, setSearchStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [retry, setRetry] = useState(0);
   const t = TRANSLATIONS[lang].map;
 
+  const district = ASTANA_DISTRICTS.find((item) => item.id === districtId);
+  const position = userPosition && isWithinAstana(...userPosition) ? userPosition : null;
+  const latitude = district?.lat ?? position?.[0];
+  const longitude = district?.lng ?? position?.[1];
+  const locationLabel = district ? (lang === 'kz' ? district.name_kz : district.name_ru)
+    : position ? (lang === 'kz' ? 'Менің геолокациям' : 'Моя геопозиция') : 'Астана';
+
   useEffect(() => {
-    if (!open) return;
-    let active = true;
-
-    const loadNearby = async (lat: number, lng: number) => {
-      const res = await apiClient.getNearbyEventsRPC({
-        lat,
-        lng,
-        radiusKm,
-        windowHours: 3,
-      });
-      if (active) setResults(res.data || []);
-    };
-
+    if (!open) {
+      setDistrictId(null);
+      setResults([]);
+      return;
+    }
+    if (districtId) return;
     if (userPosition) {
-      setGeoStatus('granted');
-      void loadNearby(userPosition[0], userPosition[1]);
-      return () => {
-        active = false;
-      };
+      setGeoStatus(isWithinAstana(...userPosition) ? 'granted' : 'denied');
+      return;
     }
 
-    if (typeof navigator !== 'undefined' && navigator.geolocation) {
-      setGeoStatus('loading');
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          const lat = pos.coords.latitude;
-          const lng = pos.coords.longitude;
-          const inAstana = lat >= 50.9 && lat <= 51.4 && lng >= 71.1 && lng <= 71.7;
-          if (inAstana) {
-            setGeoStatus('granted');
-            setLocationLabel(lang === 'kz' ? 'Менің геолокациям' : 'Моя геопозиция');
-            onUpdatePosition([lat, lng], 'GPS');
-            void loadNearby(lat, lng);
-          } else {
-            setGeoStatus('denied');
-          }
-        },
-        () => {
-          setGeoStatus('denied');
-        },
-        { timeout: 3500 }
-      );
-    } else {
-      setGeoStatus('denied');
-    }
-
-    return () => {
-      active = false;
-    };
-  }, [open, radiusKm, userPosition]);
-
-  const handleSelectDistrict = async (dId: string) => {
-    const dist = ASTANA_DISTRICTS.find((d) => d.id === dId);
-    if (!dist) return;
-    const label = lang === 'kz' ? dist.name_kz : dist.name_ru;
-    setLocationLabel(label);
-    setGeoStatus('granted');
-    onUpdatePosition([dist.lat, dist.lng], label);
-    const res = await apiClient.getNearbyEventsRPC({
-      lat: dist.lat,
-      lng: dist.lng,
-      radiusKm,
-      windowHours: 3,
+    let active = true;
+    setGeoStatus('loading');
+    void requestUserPosition().then((point) => {
+      if (!active) return;
+      if (point) onUpdatePosition(point);
+      setGeoStatus(point && isWithinAstana(...point) ? 'granted' : 'denied');
     });
-    setResults(res.data || []);
-  };
+    return () => { active = false; };
+  }, [open, userPosition, districtId, onUpdatePosition]);
+
+  useEffect(() => {
+    if (!open || latitude === undefined || longitude === undefined) return;
+    const controller = new AbortController();
+    setSearchStatus('loading');
+    void apiClient.getNearbyEventsRPC({
+      lat: latitude, lng: longitude, radiusKm, signal: controller.signal,
+    }).then((result) => {
+      if (controller.signal.aborted) return;
+      setResults(result.data ?? []);
+      setSearchStatus(result.error ? 'error' : 'ready');
+    });
+    return () => controller.abort();
+  }, [open, latitude, longitude, radiusKm, retry]);
 
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col justify-end md:items-center md:justify-center md:p-4">
-      <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-[2px]" onClick={onClose} />
-      <div className="relative w-full md:max-w-xl bg-white rounded-t-[28px] md:rounded-3xl px-5 pt-3 pb-7 shadow-2xl max-h-[85vh] overflow-y-auto no-sb">
+    <div className="app-overlay z-50 flex flex-col justify-end md:items-center md:justify-center md:p-4">
+      <div className="app-sheet-shade absolute inset-0 bg-slate-900/50 backdrop-blur-[2px]" onClick={onClose} />
+      <div role="dialog" aria-modal="true" aria-label={t.nearbySheetTitle}
+        className="app-sheet-panel motion-sheet relative w-full md:max-w-xl bg-white rounded-t-[28px] md:rounded-3xl px-5 pt-3 pb-7 shadow-2xl overflow-y-auto no-sb">
         <div className="w-10 h-1.5 bg-slate-300 rounded-full mx-auto mb-3 md:hidden" />
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-lg font-bold text-slate-900">{t.nearbySheetTitle}</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              {locationLabel} · {lang === 'kz' ? 'Радиус' : 'Радиус'} {radiusKm} {t.km}
+              {locationLabel} · {radiusKm} {t.km}
             </p>
           </div>
           <button
             onClick={onClose}
             className="tap rounded-full text-slate-500 text-lg grid place-items-center cursor-pointer"
-            aria-label="Close"
+            aria-label={lang === 'kz' ? 'Жабу' : 'Закрыть'}
           >
             ✕
           </button>
         </div>
 
-        {/* District selector if geolocation denied or user wants to switch */}
         <div className="mt-3">
-          {geoStatus === 'denied' && (
+          {geoStatus === 'denied' && !district && (
             <div className="rounded-2xl bg-indigo-50 border border-indigo-100 p-3.5 mb-3">
               <p className="text-xs font-bold text-indigo-900">{t.noLocationTitle}</p>
               <p className="text-[11px] text-indigo-700 mt-0.5">{t.noLocationDesc}</p>
@@ -137,8 +108,10 @@ export const NearbyNowSheet: React.FC<NearbyNowSheetProps> = ({
             {ASTANA_DISTRICTS.map((d) => (
               <button
                 key={d.id}
-                onClick={() => handleSelectDistrict(d.id)}
-                className="px-3 py-1.5 rounded-full bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-[11px] font-semibold text-slate-700 whitespace-nowrap transition cursor-pointer"
+                type="button"
+                onClick={() => setDistrictId(d.id)}
+                aria-pressed={districtId === d.id}
+                className="tap px-3 py-1.5 rounded-full bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-[11px] font-semibold text-slate-700 whitespace-nowrap transition cursor-pointer"
               >
                 📍 {(lang === 'kz' ? d.name_kz : d.name_ru).split(' (')[0]}
               </button>
@@ -146,16 +119,15 @@ export const NearbyNowSheet: React.FC<NearbyNowSheetProps> = ({
           </div>
         </div>
 
-        {/* Radius quick chips (including 0.1 km to test F-06 empty state!) */}
         <div className="flex items-center gap-2 mt-3">
-          <span className="text-[11px] font-semibold text-slate-500">
-            {lang === 'kz' ? 'Радиус:' : 'Радиус:'}
-          </span>
+          <span className="text-[11px] font-semibold text-slate-500">Радиус</span>
           {[0.1, 1, 3, 5, 10].map((r) => (
             <button
               key={r}
+              type="button"
               onClick={() => setRadiusKm(r)}
-              className={`px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer ${
+              aria-pressed={radiusKm === r}
+              className={`tap px-1.5 rounded-full text-[11px] font-semibold cursor-pointer ${
                 radiusKm === r
                   ? 'bg-indigo-600 text-white'
                   : 'bg-slate-100 text-slate-600'
@@ -167,13 +139,22 @@ export const NearbyNowSheet: React.FC<NearbyNowSheetProps> = ({
         </div>
 
         <div className="mt-4 space-y-3">
-          {geoStatus === 'loading' && (
+          {((geoStatus === 'loading' && !district) || (latitude !== undefined && searchStatus === 'loading')) && (
             <div className="py-8 text-center text-sm text-slate-500">
               {lang === 'kz' ? 'Геолокация анықталуда...' : 'Определяем геопозицию...'}
             </div>
           )}
 
-          {geoStatus !== 'loading' && results.length === 0 && (
+          {latitude !== undefined && searchStatus === 'error' && (
+            <div role="alert" className="rounded-xl bg-red-50 p-3 text-sm text-red-800">
+              {lang === 'kz' ? 'Іздеу уақытша қолжетімсіз.' : 'Поиск рядом временно недоступен.'}
+              <button className="tap ml-2 font-semibold" onClick={() => setRetry((value) => value + 1)}>
+                {lang === 'kz' ? 'Қайталау' : 'Повторить'}
+              </button>
+            </div>
+          )}
+
+          {latitude !== undefined && searchStatus === 'ready' && results.length === 0 && (
             <NearbyEmptyState
               lang={lang}
               onExpandRadius={() => setRadiusKm(10)}
@@ -184,7 +165,7 @@ export const NearbyNowSheet: React.FC<NearbyNowSheetProps> = ({
             />
           )}
 
-          {geoStatus !== 'loading' &&
+          {latitude !== undefined && searchStatus === 'ready' &&
             results.map(({ event, distanceKm }) => {
               const cat = categories.find((c) => c.id === event.category_id);
               const live = isEventLiveNow(event.starts_at, event.ends_at);
@@ -197,14 +178,7 @@ export const NearbyNowSheet: React.FC<NearbyNowSheetProps> = ({
                   }}
                   className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-sm flex gap-3 items-center cursor-pointer hover:border-indigo-300 transition"
                 >
-                  <div
-                    className="w-16 h-16 rounded-xl flex-none grid place-items-center text-2xl text-white"
-                    style={{
-                      background: event.poster_gradient || 'linear-gradient(135deg,#4F46E5,#0EA5E9)',
-                    }}
-                  >
-                    {cat?.icon || '📍'}
-                  </div>
+                  <EventPoster event={event} category={cat} className="w-[92px] self-start rounded-xl shrink-0" />
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-1.5">
                       {live && (
@@ -238,4 +212,4 @@ export const NearbyNowSheet: React.FC<NearbyNowSheetProps> = ({
       </div>
     </div>
   );
-};
+}

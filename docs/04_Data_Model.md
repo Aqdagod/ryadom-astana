@@ -32,14 +32,14 @@
 
                                    Report
 
-Роли хранятся в поле User.role: user, moderator, admin. Гость не хранится. автор события — это User (Event.author_id).
+Роли хранятся в поле User.role: user, moderator, admin. Гость не хранится. Автор события — это User (Event.author_id).
 
 Рядом · Модель данных · Неделя 8                                                                                    2
 ```
 
 ## Страница 3
 
-Один User создаёт много Event через Event.author_id. Каждому Event соответствует одна Category. Attendance и Favorite соединяют User и Event через составной первичный ключ. У Report собственный id и уникальная пара reporter_id/event_id. Moderation связывает мероприятие с модератором, Notification — с получателем. Subscription имеет подписчика и одну цель, категорию либо автора. EventSource связывает событие и канал Source, поэтому несколько объявлений могут вести к одной карточке. Обозначения 1, N и 0..1 показывают кратность. Физические SQL-типы всех полей в документе не приведены.
+Один User создаёт много Event через Event.author_id. Каждому Event соответствует одна Category. Attendance и Favorite соединяют User и Event через составной первичный ключ. У Report собственный id и уникальная пара reporter_id/event_id. Moderation связывает мероприятие с модератором, Notification — с получателем. Subscription имеет подписчика и одну цель, категорию либо автора. EventSource связывает событие и канал Source, поэтому несколько объявлений могут вести к одной карточке. Обозначения 1, N и 0..1 показывают кратность. Физические типы и ограничения фиксируются миграциями в `supabase/migrations`. Идентификаторы основных сущностей имеют тип `uuid`, время хранится как `timestamptz`, цена как `numeric`. Публичная проекция `public_authors` отдаёт только ID автора и имя. Для Telegram ID используется строковое представление целого идентификатора. При входе запись `User.id` получает UUID из Supabase Auth. При обезличивании аккаунта доменная запись остаётся для сохранения истории.
 
 ### Текст и подписи страницы
 
@@ -85,9 +85,11 @@ ER-диаграмма
 | Сущность | Ключи | Атрибуты | FR |
 | --- | --- | --- | --- |
 | User | PK id UK telegram id _ | name, role, language, is blocked, created at, deleted at _ _ _ | FR-06–08 |
-| Event | PK id FK author id, category id _ _ | title, description, starts at, ends at, lat, lng, address, price, _ _ poster url, status, created at _ _ | FR-01–04, 09– 11 |
-| Category | PK id UK slug | name ru, name kz _ _ | FR-02 |
-| Moderation | PK id FK event id, moderator id _ _ | decision, reason, created at _ | FR-12 |
+| Event | PK id, FK author_id, FK category_id | title, description, starts_at, ends_at, lat, lng, address, price, poster_url, status, rejection_reason, created_at, updated_at. Необязательное `external_url` хранит HTTPS-ссылку на билеты или источник ручного события. | FR-01–04, FR-07–10 |
+| Category | PK id, UK slug | name_ru, name_kz, icon (необязательная), sort_order, is_active. Неактивная категория сохраняется у связанных событий и не назначается новым карточкам. | FR-02, F-42 |
+| Moderation | PK id, FK event_id, moderator_id, report_id (необязательная) | decision, reason, created_at. `report_id` связывает решение о снятии публикации с жалобой. | FR-10, FR-12 |
+
+Для F-23 служебная таблица `private.poster_withdrawals` хранит путь афиши, ID события, срок захвата задачи и время снятия публичного доступа. Очередь закрыта для клиентов. Файлы, снятые по подтверждённым жалобам на авторские права, находятся в закрытом бакете `withdrawn-posters`.
 
 ### Текст и подписи страницы
 
@@ -99,7 +101,7 @@ ER-диаграмма
                    UK telegram_id
 
  Event             PK id                       title, description, starts_at, ends_at, lat, lng, address, price,   FR-01–04, 09–
-                   FK author_id, category_id   poster_url, status, created_at                                      11
+                   FK author_id, category_id   poster_url, status, rejection_reason, created_at                                      11
 
  Category          PK id                       name_ru, name_kz                                                    FR-02
                    UK slug
@@ -117,10 +119,17 @@ ER-диаграмма
 | Attendance | PK (user id, event id) _ _ | created at _ | FR-13 |
 | Favorite | PK (user id, event id) _ _ | created at _ | FR-14 |
 | Subscription | PK id; FK user id _ | type, category id или author id _ _ | FR-15 |
-| Report | PK id; UK (reporter id, event id) _ _ | reason, status, resolved by, created at _ _ | FR-16 |
+| Report | PK id; UK (reporter_id, event_id) | reason, status, resolved_by, resolved_at, created_at. Необязательное `comment` содержит до 1000 символов и доступно автору жалобы и модератору. | FR-12 |
 | Source | PK id; UK handle | name, is active, last fetched at _ _ _ | FR-17 |
 | EventSource | PK id; FK event id, source id _ _ | original url, fetched at _ _ | FR-04, 17 |
-| Notification | PK id; FK user id, event id _ _ | type, status, sent at _ | FR-11, 15, 18 |
+| Notification | PK id, FK user_id, FK event_id | type, status, sent_at, created_at. Для еженедельного дайджеста `event_id` равен NULL. Поле `read_at` хранит время чтения уведомления в кабинете и не влияет на статус доставки в Telegram. | FR-09, FR-10, F-31, F-34 |
+| AuditLog (`audit_logs`) | PK id, FK actor_id, target_id | action, details, created_at. Запись создаётся вместе с изменением. Администратор видит весь журнал кабинетов, модератор видит собственные записи. | F-44 |
+
+`Notification.event_title` и `rejection_reason` фиксируют содержимое на момент постановки в очередь. Поля `delivery_attempts`, `delivery_after`, `delivery_token`, `delivery_claimed_at` и `delivery_error` обслуживают повторы и параллельную обработку.
+
+`User.weekly_digest_enabled` фиксирует подписку на личный дайджест, установленную через бота. `Notification.digest_week` связывает доставку с выпуском. `private.weekly_digests` хранит один снимок подборки на неделю и технический статус доставки выпуска в Telegram-канал.
+
+`web_login_sessions` хранит одноразовый токен браузерного входа, хеш отдельного ключа браузера и состояния `pending`, `confirmed`, `consumed`. После подтверждения запись связывается с `User`. Сессия хранится в зашифрованном виде до погашения, срок действия ссылки составляет пять минут. Доступ к таблице и атомарному погашению закрыт для клиентских ролей.
 
 ### Текст и подписи страницы
 
@@ -140,7 +149,7 @@ ER-диаграмма
 
  EventSource        PK id; FK event_id, source_id       original_url, fetched_at                  FR-04, 17
 
- Notification       PK id; FK user_id, event_id         type, status, sent_at                     FR-11, 15, 18
+ Notification       PK id; FK user_id, event_id         type, status, sent_at, created_at          FR-09, FR-10, F-31, F-34
 
 Рядом · Модель данных · Неделя 8                                                                                  5
 ```
@@ -188,18 +197,18 @@ ER-диаграмма
 
 ## Страница 7
 
+Для проверки координат MVP использует границы, уже заданные формой выбора точки (`src/utils/time.ts`): широта 51.01–51.28, долгота 71.25–71.62, WGS 84. Геометрия вычисляется из `lng` и `lat`. Два функциональных индекса GiST поддерживают выборку по `bbox` и расстоянию. Индекс по статусу и времени начала поддерживает афишу, частичный индекс по окончанию ускоряет архивацию.
+
 ### Текст и подписи страницы
 
 ```text
 Статусы и правила целостности
 
-  Event.status: переходы                         Ограничения в БД
-   • Черновик → На модерации                     • title: 3–100 символов
-   • На модерации → Опубликовано или Отклонено   • ends_at позже starts_at
-   • Опубликовано → Отменено, Завершено,         • price не меньше 0
-     Отклонено (по жалобе)                       • координаты в пределах Астаны
-   • Отклонено → Черновик                        • reason отклонения от 10 символов
-   • Остальные переходы запрещены                • одна жалоба на пару (user, event)
-
-Рядом · Модель данных · Неделя 8                                                       7
+  Event.status: draft, pending_moderation, published, rejected, cancelled, archived.
+  Матрица переходов приведена в 07_Behavior.md.
+  title: 3–100 символов; ends_at позже starts_at; price не меньше 0.
+  При отклонении у события и решения модератора обязательна причина от 10 символов.
+  Одна отметка «Иду», одна отметка избранного и одна жалоба на пару (user, event).
+  Подписка имеет ровно одну цель (автор или категория); повтор той же цели исключён.
+  Источники и связи с постами входят в схему, автосбор включается на этапе P1.
 ```

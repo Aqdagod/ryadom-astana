@@ -10,6 +10,15 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'strip-tailwind-banner',
+        enforce: 'pre',
+        transform(source, id) {
+          if (!/\.css(?:\?|$)/.test(id)) return;
+          const code = source.replace(/^\/\*!\s*tailwindcss v[^\r\n]*?\*\/\r?\n?/, '');
+          if (code !== source) return {code, map: null};
+        },
+      },
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
@@ -45,8 +54,19 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          mode: 'production',
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          directoryIndex: null,
+          navigateFallback: null,
+          modifyURLPrefix: { 'index.html': 'index.html?offline-shell=1' },
           runtimeCaching: [
+            {
+              urlPattern: ({ request, sameOrigin }) => sameOrigin && request.mode === 'navigate',
+              handler: 'NetworkOnly',
+              options: {
+                precacheFallback: { fallbackURL: '/index.html?offline-shell=1' },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -76,7 +96,7 @@ export default defineConfig(() => {
               },
             },
             {
-              urlPattern: /^https:\/\/[abc]\.tile\.openstreetmap\.org\/.*/i,
+              urlPattern: /^https:\/\/(?:[abc]\.)?tile\.openstreetmap\.org\//i,
               handler: 'StaleWhileRevalidate',
               options: {
                 cacheName: 'osm-tiles-cache',
@@ -91,14 +111,7 @@ export default defineConfig(() => {
             },
           ],
         },
-        devOptions: {
-          enabled: true,
-          type: 'module',
-        },
       }),
-      // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
@@ -106,8 +119,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -115,9 +128,20 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      rolldownOptions: {
+        output: {
+          manualChunks(id) {
+            if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(id)) return 'react-runtime';
+            if (id.includes('/node_modules/@supabase/')) return 'supabase';
+            if (/\/node_modules\/(?:leaflet|leaflet\.markercluster)\//.test(id)) return 'leaflet';
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': import.meta.dirname,
       },
     },
     server: {

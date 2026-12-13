@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { Category, Event, Report, UserRole } from '../types/database';
+import React, { useRef, useState } from 'react';
+import { ApiResponse, Category, Event, Report, UserRole } from '../types/database';
 import { Lang, TRANSLATIONS } from '../i18n/translations';
+import { apiErrorText } from '../i18n/apiErrors';
 import { apiClient } from '../services/apiClient';
 import { formatAlmatyDateTime } from '../utils/time';
 import { ForbiddenState } from './SystemStates';
@@ -27,6 +28,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
   onNotify,
 }) => {
   const [mainTab, setMainTab] = useState<'events' | 'reports'>('events');
+  const [queueFilter, setQueueFilter] = useState<'all' | 'new' | 'updated'>('all');
   const [sourceFilter, setSourceFilter] = useState<'all' | 'auto' | 'authors'>('all');
   const [reasons, setReasons] = useState<Record<string, string>>({});
   const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
@@ -35,21 +37,22 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
   const [editAddress, setEditAddress] = useState('');
   const [editPrice, setEditPrice] = useState('0');
   const [editCatId, setEditCatId] = useState('');
+  const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const inFlight = useRef(new Set<string>());
 
   const t = TRANSLATIONS[lang].moderation;
   const tm = TRANSLATIONS[lang].map;
   const td = TRANSLATIONS[lang].detail;
 
-  // RLS Check via apiClient
   const queueRes = apiClient.getModerationQueue();
-  if (queueRes.error?.status === 403) {
+  if (queueRes.error) {
     return (
-      <div className="flex-1 flex flex-col bg-[#F8FAFC] overflow-hidden">
-        <header className="bg-white px-5 pt-2 pb-3 border-b border-slate-200 flex-none">
-          <h1 className="text-[22px] font-bold text-slate-900 leading-tight">{t.title}</h1>
+      <div className="motion-screen flex-1 min-h-0 flex flex-col overflow-hidden">
+        <header className="app-screen-header px-5 pt-2 pb-3 border-b border-slate-200 flex-none">
+          <h1 className="brand-title">{t.title}</h1>
           <p className="text-[13px] text-red-600 font-semibold">403 FORBIDDEN</p>
         </header>
-        <main className="flex-1 overflow-y-auto px-4 py-6">
+        <main className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-6">
           <ForbiddenState lang={lang} onHome={onGoHome} onBack={onBack} />
         </main>
       </div>
@@ -63,10 +66,27 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
   const authorCount = queue.filter((e) => !e.is_auto_collected).length;
 
   const filteredQueue = queue.filter((e) => {
+    if (queueFilter !== 'all' && Boolean(e.was_moderated) !== (queueFilter === 'updated')) return false;
     if (sourceFilter === 'auto') return e.is_auto_collected;
     if (sourceFilter === 'authors') return !e.is_auto_collected;
     return true;
   });
+
+  const runAction = async (id: string, action: () => Promise<ApiResponse<unknown>>, success: string) => {
+    if (inFlight.current.has(id)) return;
+    inFlight.current.add(id);
+    setBusy(new Set(inFlight.current));
+    setValidationErrors((previous) => ({ ...previous, [id]: '' }));
+    try {
+      const result = await action();
+      const error = result.error;
+      if (error) setValidationErrors((previous) => ({ ...previous, [id]: apiErrorText(error, lang) }));
+      else onNotify(success);
+    } finally {
+      inFlight.current.delete(id);
+      setBusy(new Set(inFlight.current));
+    }
+  };
 
   const startEditing = (ev: Event) => {
     setEditingId(ev.id);
@@ -84,44 +104,25 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
       category_id: editCatId || undefined,
     });
     if (res.error) {
-      onNotify(res.error.message);
+      onNotify(apiErrorText(res.error, lang));
       return;
     }
     setEditingId(null);
     onNotify(lang === 'kz' ? 'Өрістер жаңартылды' : 'Поля обновлены');
   };
 
-  const handleApprove = async (ev: Event) => {
-    const res = await apiClient.moderateEvent(ev.id, 'approved');
-    if (res.error) {
-      onNotify(res.error.message);
-      return;
-    }
-    onNotify(
-      lang === 'kz'
-        ? `«${ev.title}» Астана картасында жарияланды!`
-        : `«${ev.title}» опубликовано и появилось на карте Астаны!`
-    );
-  };
-
-  const handleReject = async (ev: Event) => {
-    const reason = reasons[ev.id] || '';
-    const res = await apiClient.moderateEvent(ev.id, 'rejected', reason);
-    if (res.error) {
-      setValidationErrors({ ...validationErrors, [ev.id]: `${res.error.status} ${res.error.code}: ${res.error.message}` });
-      return;
-    }
-    setValidationErrors({ ...validationErrors, [ev.id]: '' });
-    onNotify(lang === 'kz' ? `«${ev.title}» қабылданбады` : `«${ev.title}» отклонено`);
+  const changeReason = (id: string, value: string) => {
+    setReasons((previous) => ({ ...previous, [id]: value }));
+    setValidationErrors((previous) => ({ ...previous, [id]: '' }));
   };
 
   return (
-    <div className="flex-1 flex flex-col bg-[#F8FAFC] overflow-hidden">
-      <header className="bg-white px-5 pt-2 lg:pt-4 pb-3 border-b border-slate-200 flex-none">
+    <div className="motion-screen flex-1 min-h-0 flex flex-col overflow-hidden">
+      <header className="app-screen-header px-5 pt-2 lg:pt-4 pb-3 border-b border-slate-200 flex-none">
         <div className="max-w-5xl mx-auto">
           <div className="flex items-center justify-between">
             <div>
-              <h1 className="text-[22px] font-bold text-slate-900 leading-tight">{t.title}</h1>
+              <h1 className="brand-title">{t.title}</h1>
               <p className="text-[13px] text-slate-500">
                 {t.inQueue}: {queue.length} · {t.reportsTab}: {openReports.length}
               </p>
@@ -131,7 +132,6 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
             </span>
           </div>
 
-          {/* Events / Reports switch */}
           <div className="flex bg-slate-100 rounded-xl p-1 mt-3 max-w-md">
             <button
               onClick={() => setMainTab('events')}
@@ -152,6 +152,21 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
           </div>
 
           {mainTab === 'events' && (
+            <div className="flex flex-wrap gap-2 mt-2.5">
+              {([
+                ['all', t.all, queue.length],
+                ['new', t.newEntries, queue.filter((event) => !event.was_moderated).length],
+                ['updated', t.updatedEntries, queue.filter((event) => event.was_moderated).length],
+              ] as const).map(([value, label, count]) => (
+                <button key={value} type="button" onClick={() => setQueueFilter(value)} aria-pressed={queueFilter === value}
+                  className={`min-h-11 rounded-full px-3 text-sm ${queueFilter === value ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700'}`}>
+                  {label} · {count}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {mainTab === 'events' && autoCount > 0 && (
             <div className="flex gap-2 mt-2.5">
               {(
                 [
@@ -177,10 +192,10 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
         </div>
       </header>
 
-      <main className="flex-1 overflow-y-auto no-sb px-4 py-4 lg:px-6 lg:py-6">
+      <main className="flex-1 min-h-0 overflow-y-auto overscroll-contain no-sb px-4 py-4 lg:px-6 lg:py-6">
         <div className="max-w-5xl mx-auto grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
         {mainTab === 'events' && filteredQueue.length === 0 && (
-          <div className="md:col-span-2 bg-white rounded-2xl border border-slate-200 p-6 text-center text-xs text-slate-500">
+          <div className="md:col-span-2 app-cabinet-card bg-white border p-6 text-center text-xs text-slate-500">
             {lang === 'kz' ? 'Модерация кезегі бос 🎉' : 'Очередь модерации пуста 🎉'}
           </div>
         )}
@@ -189,14 +204,14 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
           filteredQueue.map((ev) => {
             const cat = categories.find((c) => c.id === ev.category_id);
             const reasonVal = reasons[ev.id] ?? '';
-            const isValidReason = reasonVal.trim().length >= 10;
+            const isValidReason = [...reasonVal.trim()].length >= 10;
             const errText = validationErrors[ev.id];
             const isEditing = editingId === ev.id;
 
             return (
               <article
                 key={ev.id}
-                className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4"
+                className="app-cabinet-card bg-white border shadow-sm p-4"
               >
                 <div className="flex items-center justify-between">
                   {ev.is_auto_collected ? (
@@ -208,7 +223,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
                       👤 {lang === 'kz' ? 'Автордан' : 'От автора'}
                     </span>
                   )}
-                  <span className="text-[11px] text-slate-400">
+                  <span className="text-[11px] text-slate-600">
                     {formatAlmatyDateTime(ev.created_at, lang)}
                   </span>
                 </div>
@@ -216,7 +231,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
                 {isEditing ? (
                   <div className="mt-3 space-y-2.5 bg-slate-50 rounded-xl p-3 border border-slate-200">
                     <div>
-                      <label className="text-[11px] font-semibold text-slate-600">Название</label>
+                      <label className="text-[11px] font-semibold text-slate-600">{lang === 'kz' ? 'Атауы' : 'Название'}</label>
                       <input
                         value={editTitle}
                         onChange={(e) => setEditTitle(e.target.value)}
@@ -224,7 +239,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="text-[11px] font-semibold text-slate-600">Адрес</label>
+                      <label className="text-[11px] font-semibold text-slate-600">{lang === 'kz' ? 'Мекенжай' : 'Адрес'}</label>
                       <input
                         value={editAddress}
                         onChange={(e) => setEditAddress(e.target.value)}
@@ -233,7 +248,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       <div>
-                        <label className="text-[11px] font-semibold text-slate-600">Цена, ₸</label>
+                        <label className="text-[11px] font-semibold text-slate-600">{lang === 'kz' ? 'Бағасы, ₸' : 'Цена, ₸'}</label>
                         <input
                           type="number"
                           min={0}
@@ -243,7 +258,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
                         />
                       </div>
                       <div>
-                        <label className="text-[11px] font-semibold text-slate-600">Категория</label>
+                        <label className="text-[11px] font-semibold text-slate-600">{lang === 'kz' ? 'Санат' : 'Категория'}</label>
                         <select
                           value={editCatId}
                           onChange={(e) => setEditCatId(e.target.value)}
@@ -334,18 +349,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
                   </div>
                 )}
 
-                {ev.is_auto_collected && ev.llm_confidence && (
-                  <div className="mt-3 rounded-xl bg-amber-50 border border-amber-100 p-3 text-[12px] text-amber-800 leading-snug">
-                    <span className="font-semibold">
-                      {lang === 'kz'
-                        ? `LLM сенімділігі: ${ev.llm_confidence}%.`
-                        : `Уверенность LLM: ${ev.llm_confidence}%.`}
-                    </span>{' '}
-                    {t.llmNote}
-                  </div>
-                )}
-
-                {!isEditing && (
+                {!isEditing && ev.is_auto_collected && (
                   <button
                     onClick={() => startEditing(ev)}
                     className="mt-3 w-full h-10 rounded-xl bg-indigo-50 text-indigo-700 text-[13px] font-semibold cursor-pointer hover:bg-indigo-100 transition"
@@ -359,6 +363,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
                     {t.rejectReasonLabel}
                   </label>
                   <textarea
+                    aria-label={t.rejectReasonLabel}
                     rows={2}
                     value={reasonVal}
                     onChange={(e) => {
@@ -382,7 +387,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
                     >
                       {errText || (isValidReason ? '✓ ОК' : t.minChars)}
                     </p>
-                    <p className="text-[11px] text-slate-400 tabular-nums">
+                    <p className="text-[11px] text-slate-600 tabular-nums">
                       {reasonVal.trim().length} / 10
                     </p>
                   </div>
@@ -390,7 +395,8 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
 
                 <div className="grid grid-cols-2 gap-2 mt-3">
                   <button
-                    onClick={() => handleReject(ev)}
+                    onClick={() => void runAction(ev.id, () => apiClient.moderateEvent(ev.id, 'rejected', reasonVal), t.rejectedNotice)}
+                    disabled={!isValidReason || busy.has(ev.id) || isEditing}
                     className={`h-11 rounded-xl text-[14px] font-bold cursor-pointer transition ${
                       isValidReason
                         ? 'bg-red-600 text-white shadow-md shadow-red-200 hover:bg-red-700'
@@ -400,10 +406,11 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
                     {t.reject}
                   </button>
                   <button
-                    onClick={() => handleApprove(ev)}
+                    onClick={() => void runAction(ev.id, () => apiClient.moderateEvent(ev.id, 'approved'), t.publishedNotice)}
+                    disabled={busy.has(ev.id) || isEditing}
                     className="h-11 rounded-xl bg-emerald-500 text-white text-[14px] font-bold shadow-md shadow-emerald-500/30 hover:bg-emerald-600 transition cursor-pointer"
                   >
-                    {t.approve}
+                    {t.publish}
                   </button>
                 </div>
               </article>
@@ -411,7 +418,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
           })}
 
         {mainTab === 'reports' && openReports.length === 0 && (
-          <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center text-xs text-slate-500">
+          <div className="app-cabinet-card bg-white border p-6 text-center text-xs text-slate-500">
             {lang === 'kz' ? 'Ашық шағымдар жоқ' : 'Открытых жалоб нет'}
           </div>
         )}
@@ -419,53 +426,49 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
         {mainTab === 'reports' &&
           openReports.map((rep) => {
             const ev = events.find((e) => e.id === rep.event_id);
+            const published = ev?.status === 'published';
+            const reason = reasons[rep.id] ?? '';
             return (
               <article
                 key={rep.id}
-                className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm"
+                className="app-cabinet-card bg-white border p-4 shadow-sm"
               >
                 <div className="flex items-center justify-between">
                   <span className="px-2.5 py-0.5 rounded-full bg-red-50 text-red-700 text-[11px] font-bold">
                     ⚑ {td.reportReasons[rep.reason]}
                   </span>
-                  <span className="text-[11px] text-slate-400">
+                  <span className="text-[11px] text-slate-600">
                     {formatAlmatyDateTime(rep.created_at, lang)}
                   </span>
                 </div>
                 <h3 className="text-sm font-bold text-slate-900 mt-2">
                   {ev?.title || rep.event_id}
                 </h3>
-                {rep.comment && (
-                  <p className="text-xs text-slate-600 mt-1 bg-slate-50 rounded-xl p-2.5">
-                    «{rep.comment}»
-                  </p>
+                {rep.comment && <p className="mt-2 text-sm text-slate-700 whitespace-pre-wrap break-words">{rep.comment}</p>}
+                {published && (
+                  <label className="mt-3 block text-sm font-semibold text-slate-800">
+                    {t.unpublishReason}
+                    <textarea value={reason} rows={2} onChange={(event) => changeReason(rep.id, event.target.value)}
+                      className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" />
+                    <span className="text-xs font-normal text-slate-500">{t.minChars}</span>
+                  </label>
                 )}
+                {validationErrors[rep.id] && <p role="alert" className="mt-2 text-sm text-red-700">{validationErrors[rep.id]}</p>}
                 <div className="grid grid-cols-2 gap-2 mt-3">
                   <button
-                    onClick={async () => {
-                      const r = await apiClient.resolveReport(rep.id, 'dismissed');
-                      if (r.error) onNotify(r.error.message);
-                      else onNotify(lang === 'kz' ? 'Шағым жабылды' : 'Жалоба отклонена');
-                    }}
-                    className="h-10 rounded-xl border border-slate-300 text-slate-700 text-xs font-semibold cursor-pointer"
+                    onClick={() => void runAction(rep.id, () => apiClient.resolveReport(rep.id, 'dismissed'), t.dismissedNotice)}
+                    disabled={busy.has(rep.id)}
+                    className="min-h-11 rounded-xl border border-slate-300 text-slate-700 text-xs font-semibold disabled:opacity-50"
                   >
-                    {lang === 'kz' ? 'Шағымды жабу' : 'Отклонить жалобу'}
+                    {t.dismiss}
                   </button>
                   <button
-                    onClick={async () => {
-                      const r = await apiClient.resolveReport(rep.id, 'resolved');
-                      if (r.error) onNotify(r.error.message);
-                      else {
-                        onNotify(
-                          lang === 'kz'
-                            ? 'Оқиға жарияланымнан алынды'
-                            : 'Событие снято с публикации'
-                        );
-                      }
-                    }}
-                    className="h-10 rounded-xl bg-red-600 text-white text-xs font-semibold cursor-pointer"
+                    onClick={() => void runAction(rep.id, () => apiClient.resolveReport(rep.id, 'resolved', published ? reason : undefined),
+                      published ? t.unpublishedNotice : t.resolvedNotice)}
+                    disabled={!ev || busy.has(rep.id) || (published && [...reason.trim()].length < 10)}
+                    className="min-h-11 rounded-xl bg-red-600 text-white text-xs font-semibold disabled:opacity-50"
                   >
-                    {lang === 'kz' ? 'Жарияланымнан алу' : 'Снять событие'}
+                    {published ? t.unpublish : t.resolve}
                   </button>
                 </div>
               </article>

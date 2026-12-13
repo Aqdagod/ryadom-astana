@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
-import { UserRole } from '../types/database';
+import { useEffect, useRef, useState } from 'react';
+import type { AdminOverview, ApiResponse, AuditEntry, Category, User, UserRole } from '../types/database';
 import { Lang, TRANSLATIONS } from '../i18n/translations';
-import { apiClient } from '../services/apiClient';
+import { apiErrorText } from '../i18n/apiErrors';
+import { ADMIN_PAGE_SIZE, apiClient } from '../services/apiClient';
 import { formatAlmatyFullStamp } from '../utils/time';
 import { ForbiddenState } from './SystemStates';
 
@@ -12,252 +13,289 @@ interface AdminScreenProps {
   onNotify: (msg: string) => void;
 }
 
-export const AdminScreen: React.FC<AdminScreenProps> = ({
-  lang,
-  onGoHome,
-  onBack,
-  onNotify,
-}) => {
-  const [showAddCat, setShowAddCat] = useState(false);
-  const [newCatRu, setNewCatRu] = useState('');
-  const [newCatKz, setNewCatKz] = useState('');
-  const [newCatIcon, setNewCatIcon] = useState('🎨');
+type Editor = Pick<Category, 'name_ru' | 'name_kz' | 'is_active'> & {
+  id?: string;
+  icon: string;
+  order: string;
+};
 
+const staffRoles = ['user', 'moderator', 'admin'] as const;
+const control = 'w-full min-h-11 rounded-xl border border-slate-300 bg-white px-3 text-sm';
+const secondary = 'min-h-11 rounded-xl border border-slate-300 px-3 text-sm font-semibold text-slate-700 disabled:opacity-50';
+const panel = 'app-cabinet-card border bg-white p-4';
+
+function Pagination({ page, hasMore, setPage, lang }: {
+  page: number;
+  hasMore: boolean;
+  setPage: (page: number) => void;
+  lang: Lang;
+}) {
   const t = TRANSLATIONS[lang].admin;
+  if (!page && !hasMore) return null;
+  return (
+    <div className="mt-3 flex items-center justify-between gap-2 text-sm">
+      <button className={secondary} disabled={page === 0} onClick={() => setPage(page - 1)}>{t.previousPage}</button>
+      <span>{page + 1}</span>
+      <button className={secondary} disabled={!hasMore} onClick={() => setPage(page + 1)}>{t.nextPage}</button>
+    </div>
+  );
+}
 
-  // RLS check via apiClient
-  const res = apiClient.getAdminData();
-  if (res.error?.status === 403) {
-    return (
-      <div className="flex-1 flex flex-col bg-[#F8FAFC] overflow-hidden">
-        <header className="bg-white px-5 pt-2 pb-3 border-b border-slate-200 flex-none">
-          <h1 className="text-[22px] font-bold text-slate-900 leading-tight">{t.title}</h1>
-          <p className="text-[13px] text-red-600 font-semibold">403 FORBIDDEN</p>
-        </header>
-        <main className="flex-1 overflow-y-auto px-4 py-6">
-          <ForbiddenState lang={lang} onHome={onGoHome} onBack={onBack} />
-        </main>
-      </div>
-    );
+export function AdminScreen({ lang, onGoHome, onBack, onNotify }: AdminScreenProps) {
+  const t = TRANSLATIONS[lang].admin;
+  const roles = TRANSLATIONS[lang].roles;
+  const adminData = apiClient.getAdminData().data;
+  const adminId = adminData?.admin.id;
+  const [search, setSearch] = useState('');
+  const [userPage, setUserPage] = useState(0);
+  const [auditPage, setAuditPage] = useState(0);
+  const [revision, setRevision] = useState(0);
+  const [users, setUsers] = useState<ApiResponse<{ users: User[]; total: number }>>();
+  const [audit, setAudit] = useState<ApiResponse<{ entries: AuditEntry[]; hasMore: boolean }>>();
+  const [overview, setOverview] = useState<ApiResponse<AdminOverview>>();
+  const [editor, setEditor] = useState<Editor>();
+  const [categoryError, setCategoryError] = useState('');
+  const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const inFlight = useRef(new Set<string>());
+
+  useEffect(() => {
+    if (!adminId) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      const result = await apiClient.getAdminUsers(search, userPage, controller.signal);
+      if (!controller.signal.aborted) setUsers(result);
+    }, search ? 180 : 0);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [adminId, search, userPage, revision]);
+
+  useEffect(() => {
+    if (!adminId) return;
+    const controller = new AbortController();
+    void apiClient.getAdminOverview(controller.signal).then((result) => {
+      if (!controller.signal.aborted) setOverview(result);
+    });
+    return () => controller.abort();
+  }, [adminId, revision]);
+
+  useEffect(() => {
+    if (!adminId) return;
+    const controller = new AbortController();
+    void apiClient.getAuditLog(auditPage, controller.signal).then((result) => {
+      if (!controller.signal.aborted) setAudit(result);
+    });
+    return () => controller.abort();
+  }, [adminId, auditPage, revision]);
+
+  if (!adminData) {
+    return <main className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-6">
+      <ForbiddenState lang={lang} onHome={onGoHome} onBack={onBack} />
+    </main>;
   }
 
-  const { sources, categories, users } = res.data!;
-  const activeCount = sources.filter((s) => s.is_active).length;
-
-  const handleAddCat = async () => {
-    const r = await apiClient.addCategory({
-      name_ru: newCatRu,
-      name_kz: newCatKz,
-      icon: newCatIcon,
-    });
-    if (r.error) {
-      onNotify(r.error.message);
-      return;
-    }
-    setNewCatRu('');
-    setNewCatKz('');
-    setShowAddCat(false);
-    onNotify(lang === 'kz' ? 'Санат қосылды' : 'Категория добавлена');
+  const refresh = () => {
+    setAuditPage(0);
+    setRevision((value) => value + 1);
   };
 
+  const change = async (key: string, action: () => Promise<ApiResponse<unknown>>, errorMessage = onNotify) => {
+    if (inFlight.current.has(key)) return false;
+    inFlight.current.add(key);
+    setBusy(new Set(inFlight.current));
+    try {
+      const result = await action();
+      if (result.error) {
+        errorMessage(apiErrorText(result.error, lang));
+        return false;
+      }
+      refresh();
+      return true;
+    } finally {
+      inFlight.current.delete(key);
+      setBusy(new Set(inFlight.current));
+    }
+  };
+
+  const editCategory = (category?: Category) => {
+    setCategoryError('');
+    setEditor(category ? {
+      id: category.id,
+      name_ru: category.name_ru,
+      name_kz: category.name_kz,
+      icon: category.custom_icon ?? '',
+      order: String(category.sort_order),
+      is_active: category.is_active,
+    } : { name_ru: '', name_kz: '', icon: '', order: '0', is_active: true });
+  };
+
+  const submitCategory = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!editor) return;
+    setCategoryError('');
+    const saved = await change('category', () => apiClient.saveCategory({
+      name_ru: editor.name_ru, name_kz: editor.name_kz, icon: editor.icon,
+      sort_order: Number(editor.order), is_active: editor.is_active,
+    }, editor.id), setCategoryError);
+    if (saved) {
+      setEditor(undefined);
+      onNotify(t.categorySaved);
+    }
+  };
+
+  const summary = overview?.data;
   return (
-    <div className="flex-1 flex flex-col bg-[#F8FAFC] overflow-hidden">
-      <header className="bg-white px-5 pt-2 lg:pt-4 pb-3 border-b border-slate-200 flex-none">
-        <div className="max-w-5xl mx-auto flex items-center justify-between">
-          <div>
-            <h1 className="text-[22px] font-bold text-slate-900 leading-tight">{t.title}</h1>
-            <p className="text-[13px] text-slate-500">{t.subtitle}</p>
-          </div>
-          <span className="px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 text-[11px] font-bold">
-            ADMIN
-          </span>
+    <div className="motion-screen flex-1 min-h-0 flex flex-col overflow-hidden">
+      <header className="app-screen-header px-5 py-3 border-b border-slate-200">
+        <div className="max-w-5xl mx-auto flex items-center justify-between gap-3">
+          <h1 className="brand-title">{t.title}</h1>
+          <button className={secondary} onClick={refresh}>{t.refresh}</button>
         </div>
       </header>
+      <main className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] lg:px-6">
+        <div className="max-w-5xl mx-auto grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
+          <section aria-labelledby="admin-overview" className={panel + ' lg:col-span-2'}>
+            <h2 id="admin-overview" className="mb-3 font-bold">{t.overview}</h2>
+            {overview?.error && <p role="alert">{apiErrorText(overview.error, lang)}</p>}
+            {!overview && <p role="status">{t.loading}</p>}
+            {summary && <>
+              <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+                {([[t.userCount, summary.users], [t.eventCount, summary.events], [t.published, summary.published],
+                  [t.pending, summary.pending], [t.reportCount, summary.open_reports]] as const).map(([label, count]) => (
+                  <div key={label} className="rounded-xl bg-slate-50 p-3">
+                    <dd className="text-lg font-bold tabular-nums">{count}</dd>
+                    <dt className="text-sm text-slate-600">{label}</dt>
+                  </div>
+                ))}
+              </dl>
+              <h3 className="mt-3 text-sm font-semibold">{t.topCategories}</h3>
+              {summary.top_categories.length ? <ol className="mt-1 space-y-1 text-sm">
+                {summary.top_categories.map((category) => <li key={category.id} className="flex justify-between gap-2">
+                  <span>{lang === 'kz' ? category.name_kz : category.name_ru}</span><span>{category.events}</span>
+                </li>)}
+              </ol> : <p className="text-sm text-slate-500">{t.noPublished}</p>}
+              {summary.imported_approval_rate !== null &&
+                <p className="mt-3 text-sm">{t.importedApproval} · {summary.imported_approval_rate}%</p>}
+            </>}
+          </section>
+          <section aria-labelledby="admin-users" className={panel}>
+            <h2 id="admin-users" className="font-bold">{t.usersTitle}</h2>
+            <label className="mt-3 block text-sm font-semibold">{t.searchUsers}
+              <input type="search" value={search} maxLength={100} onChange={(event) => {
+                setUsers(undefined);
+                setSearch(event.target.value);
+                setUserPage(0);
+              }} className={control + ' mt-1 font-normal'} />
+            </label>
+            {!users && <p role="status" className="mt-3 text-sm">{t.loading}</p>}
+            {users?.error && <p role="alert" className="mt-3 text-sm text-red-700">{apiErrorText(users.error, lang)}</p>}
+            {users?.data && !users.data.users.length && <p className="mt-3 text-sm">{t.noUsers}</p>}
+            <ul className="mt-2 divide-y divide-slate-100">
+              {users?.data?.users.map((user) => (
+                <li key={user.id} className="py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-semibold break-words">{user.name}</p>
+                      <p className="text-xs text-slate-600">Telegram ID {user.telegram_id}{user.is_blocked ? ' · ' + t.blocked : ''}</p>
+                    </div>
+                    <select aria-label={t.roleLabel + ' · ' + user.name} value={user.role}
+                      disabled={busy.has(user.id) || user.id === adminId}
+                      className="min-h-11 max-w-full rounded-xl border border-slate-300 px-3 text-sm"
+                      onChange={(event) => {
+                        const role = event.target.value as UserRole;
+                        void change(user.id, () => apiClient.updateUserRole(user.id, role));
+                      }}>
+                      {staffRoles.map((role) => <option key={role} value={role}>{roles[role]}</option>)}
+                    </select>
+                  </div>
+                  {user.id !== adminId && <button className={secondary + ' mt-2'} disabled={busy.has(user.id)}
+                    onClick={() => void change(user.id, () => apiClient.setUserBlocked(user.id, !user.is_blocked))}>
+                    {user.is_blocked ? t.unblock : t.block}
+                  </button>}
+                </li>
+              ))}
+            </ul>
+            <Pagination lang={lang} page={userPage} setPage={(page) => { setUsers(undefined); setUserPage(page); }}
+              hasMore={(users?.data?.total ?? 0) > (userPage + 1) * ADMIN_PAGE_SIZE} />
+          </section>
 
-      <main className="flex-1 overflow-y-auto no-sb px-4 py-4 lg:px-6 lg:py-6">
-        <div className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-        <div className="space-y-5">
-        {/* Telegram Sources */}
-        <section>
-          <div className="flex items-center justify-between mb-2">
-            <h2 className="text-[13px] font-bold text-slate-900 uppercase tracking-wide">
-              {t.channelsTitle}
-            </h2>
-            <span className="text-[11px] text-slate-400">
-              {activeCount} / {sources.length} {t.activeCount}
-            </span>
-          </div>
-          <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 shadow-sm">
-            {sources.map((src) => (
-              <div key={src.id} className="flex items-center gap-3 p-3.5">
-                <div className="flex-1 min-w-0">
-                  <p
-                    className={`text-[14px] font-semibold truncate ${
-                      src.is_active ? 'text-slate-900' : 'text-slate-400'
-                    }`}
-                  >
-                    {src.telegram_channel}
-                  </p>
-                  <p className="text-[11px] text-slate-500 mt-0.5">
-                    last_fetched_at:{' '}
-                    <span className="font-medium text-slate-700 tabular-nums">
-                      {formatAlmatyFullStamp(src.last_fetched_at)}
-                    </span>
-                    {!src.is_active && (lang === 'kz' ? ' · өшірілген' : ' · отключён')}
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  className="sw"
-                  checked={src.is_active}
-                  onChange={async () => {
-                    const r = await apiClient.toggleSourceActive(src.id);
-                    if (r.error) onNotify(r.error.message);
-                    else onNotify(`${src.telegram_channel}: ${!src.is_active ? 'ON' : 'OFF'}`);
-                  }}
-                  aria-label={src.telegram_channel}
-                />
-              </div>
-            ))}
-          </div>
-        </section>
-
-        {/* Categories */}
-        <section>
-          <div className="flex items-center justify-between mb-2">
-            <h2 className="text-[13px] font-bold text-slate-900 uppercase tracking-wide">
-              {t.categoriesTitle}
-            </h2>
-            <button
-              onClick={() => setShowAddCat(!showAddCat)}
-              className="text-[12px] font-semibold text-indigo-600 cursor-pointer"
-            >
-              {t.addCategory}
-            </button>
-          </div>
-
-          {showAddCat && (
-            <div className="bg-white rounded-2xl border border-indigo-200 p-3 mb-2.5 space-y-2 shadow-sm">
-              <div className="grid grid-cols-[52px_1fr] gap-2">
-                <input
-                  value={newCatIcon}
-                  onChange={(e) => setNewCatIcon(e.target.value)}
-                  className="h-9 rounded-lg border border-slate-300 text-center text-base"
-                  placeholder="🎨"
-                />
-                <input
-                  value={newCatRu}
-                  onChange={(e) => setNewCatRu(e.target.value)}
-                  className="h-9 px-2.5 rounded-lg border border-slate-300 text-xs"
-                  placeholder="Название (RU)"
-                />
-              </div>
-              <input
-                value={newCatKz}
-                onChange={(e) => setNewCatKz(e.target.value)}
-                className="w-full h-9 px-2.5 rounded-lg border border-slate-300 text-xs"
-                placeholder="Атауы (KZ)"
-              />
-              <button
-                onClick={handleAddCat}
-                className="w-full h-9 rounded-lg bg-indigo-600 text-white text-xs font-semibold cursor-pointer"
-              >
-                {lang === 'kz' ? 'Сақтау' : 'Добавить категорию'}
-              </button>
+          <section aria-labelledby="admin-categories" className={panel}>
+            <div className="flex items-center justify-between gap-2">
+              <h2 id="admin-categories" className="font-bold">{t.categoriesTitle}</h2>
+              <button className={secondary} disabled={busy.has('category')} onClick={() => editCategory()}>{t.addCategory}</button>
             </div>
-          )}
-
-          <div className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-sm flex flex-wrap gap-2">
-            {categories.map((cat) => (
-              <span
-                key={cat.id}
-                className="px-3 h-8 inline-flex items-center gap-1 rounded-full bg-indigo-50 text-indigo-700 text-[13px] font-semibold"
-              >
-                <span>{cat.icon}</span>
-                <span>{lang === 'kz' ? cat.name_kz : cat.name_ru}</span>
-              </span>
-            ))}
-          </div>
-        </section>
-        </div>
-
-        {/* Users & Roles */}
-        <section>
-          <h2 className="text-[13px] font-bold text-slate-900 uppercase tracking-wide mb-2">
-            {t.usersTitle}
-          </h2>
-          <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 shadow-sm">
-            {users.map((u) => (
-              <div
-                key={u.id}
-                className={`p-3.5 ${u.is_blocked ? 'bg-red-50/50' : ''}`}
-              >
-                <div className="flex items-center gap-3">
-                  <div
-                    className={`w-9 h-9 rounded-full font-bold text-[13px] flex items-center justify-center ${
-                      u.is_blocked
-                        ? 'bg-slate-200 text-slate-500'
-                        : 'bg-indigo-100 text-indigo-700'
-                    }`}
-                  >
-                    {u.avatar_initials}
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <p className="text-[14px] font-semibold text-slate-900 truncate">
-                      {u.name}
-                    </p>
-                    <p
-                      className={`text-[11px] ${
-                        u.is_blocked ? 'text-red-600 font-medium' : 'text-slate-500'
-                      }`}
-                    >
-                      {u.is_blocked ? t.blocked : u.username || `tg:${u.telegram_id}`}
-                    </p>
-                  </div>
-                  <select
-                    value={u.role}
-                    onChange={async (e) => {
-                      const r = await apiClient.updateUserRole(u.id, e.target.value as UserRole);
-                      if (r.error) onNotify(r.error.message);
-                      else onNotify(`${u.name} → ${e.target.value}`);
-                    }}
-                    className="h-9 rounded-lg border border-slate-300 bg-white text-[12px] font-semibold text-slate-700 px-2"
-                  >
-                    <option value="user">user</option>
-                    <option value="moderator">moderator</option>
-                    <option value="admin">admin</option>
-                  </select>
+            {editor && <form className="mt-3 space-y-2 rounded-xl bg-slate-50 p-3" onSubmit={(event) => void submitCategory(event)}>
+              <fieldset disabled={busy.has('category')} className="space-y-2">
+                <label className="block text-sm">{t.categoryRu}
+                  <input className={control} value={editor.name_ru} required
+                    onChange={(event) => setEditor({ ...editor, name_ru: event.target.value })} />
+                </label>
+                <label className="block text-sm">{t.categoryKz}
+                  <input className={control} value={editor.name_kz} required
+                    onChange={(event) => setEditor({ ...editor, name_kz: event.target.value })} />
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="text-sm">{t.categoryIcon}
+                    <input className={control} value={editor.icon}
+                      onChange={(event) => setEditor({ ...editor, icon: event.target.value })} />
+                  </label>
+                  <label className="text-sm">{t.categoryOrder}
+                    <input className={control} type="number" min={0} max={1000000} step={1} required value={editor.order}
+                      onChange={(event) => setEditor({ ...editor, order: event.target.value })} />
+                  </label>
                 </div>
-                <div className="flex items-center justify-between mt-2.5 pl-12">
-                  <span
-                    className={`text-[12px] ${
-                      u.is_blocked ? 'text-red-700 font-medium' : 'text-slate-600'
-                    }`}
-                  >
-                    {u.is_blocked ? t.blocked : t.block}
-                  </span>
-                  <input
-                    type="checkbox"
-                    className={`sw ${u.is_blocked ? 'sw-danger' : ''}`}
-                    checked={u.is_blocked}
-                    onChange={async () => {
-                      const r = await apiClient.toggleUserBlocked(u.id);
-                      if (r.error) onNotify(r.error.message);
-                      else {
-                        onNotify(
-                          `${u.name}: ${!u.is_blocked ? 'заблокирован' : 'разблокирован'}`
-                        );
-                      }
-                    }}
-                    aria-label={t.block}
-                  />
+                <label className="flex min-h-11 items-center gap-2 text-sm">
+                  <input type="checkbox" checked={editor.is_active}
+                    onChange={(event) => setEditor({ ...editor, is_active: event.target.checked })} /> {t.categoryActive}
+                </label>
+                {categoryError && <p role="alert" className="text-sm text-red-700">{categoryError}</p>}
+                <div className="flex flex-wrap gap-2">
+                  <button type="submit" className="min-h-11 rounded-xl bg-indigo-600 px-3 text-sm font-semibold text-white">{t.save}</button>
+                  <button type="button" className={secondary} onClick={() => setEditor(undefined)}>{t.close}</button>
                 </div>
-              </div>
-            ))}
-          </div>
-        </section>
+              </fieldset>
+            </form>}
+            <ul className="mt-2 divide-y divide-slate-100">
+              {adminData.categories.map((category) => <li key={category.id} className="flex items-center justify-between gap-2 py-2">
+                <div className="min-w-0">
+                  <span className="break-words">{category.icon} {lang === 'kz' ? category.name_kz : category.name_ru}</span>
+                  {!category.is_active && <p className="text-xs text-slate-500">{t.categoryInactive}</p>}
+                </div>
+                <button className={secondary} disabled={busy.has('category')} onClick={() => editCategory(category)}>{t.editCategory}</button>
+              </li>)}
+            </ul>
+          </section>
+
+          <section aria-labelledby="admin-audit" className={panel + ' lg:col-span-2'}>
+            <h2 id="admin-audit" className="font-bold">{t.audit}</h2>
+            {!audit && <p role="status" className="mt-2 text-sm">{t.loading}</p>}
+            {audit?.error && <p role="alert" className="mt-2 text-sm text-red-700">{apiErrorText(audit.error, lang)}</p>}
+            {audit?.data && !audit.data.entries.length && <p className="mt-2 text-sm">{t.noAudit}</p>}
+            <ul className="mt-2 divide-y divide-slate-100">
+              {audit?.data?.entries.map((entry) => <li key={entry.id} className="py-2 text-sm break-words">
+                <p className="font-semibold">{t.auditActions[entry.action]}</p>
+                <p className="text-slate-600">{entry.actor?.name ?? t.deletedAccount} · {formatAlmatyFullStamp(entry.created_at)}</p>
+                <p>{entry.details.title ?? users?.data?.users.find((user) => user.id === entry.target_id)?.name ?? entry.target_id}
+                  {entry.details.from && entry.details.to && ' · ' + roles[entry.details.from] + ' → ' + roles[entry.details.to]}</p>
+                {entry.details.reason && <p className="whitespace-pre-wrap text-slate-600">{entry.details.reason}</p>}
+              </li>)}
+            </ul>
+            <Pagination lang={lang} page={auditPage} setPage={(page) => { setAudit(undefined); setAuditPage(page); }}
+              hasMore={audit?.data?.hasMore ?? false} />
+          </section>
+          {adminData.sources.length > 0 && <details className={panel + ' lg:col-span-2'}>
+            <summary className="cursor-pointer font-bold">{t.channelsTitle}</summary>
+            <ul className="mt-2 divide-y divide-slate-100">
+              {adminData.sources.map((source) => <li key={source.id} className="flex min-h-11 items-center justify-between gap-2">
+                <span>@{source.handle}</span>
+                <input type="checkbox" className="sw" checked={source.is_active} aria-label={source.handle}
+                  disabled={busy.has(source.id)} onChange={() => void change(source.id, () => apiClient.toggleSourceActive(source.id))} />
+              </li>)}
+            </ul>
+          </details>}
         </div>
       </main>
     </div>
   );
-};
+}

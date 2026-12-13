@@ -1,6 +1,9 @@
-import React, { useEffect, useRef } from 'react';
+import { useEffect, useEffectEvent, useRef } from 'react';
 import L from 'leaflet';
-import { Category, Event } from '../types/database';
+import 'leaflet/dist/leaflet.css';
+import { MarkerClusterGroup } from 'leaflet.markercluster';
+import { LocateFixed, Minus, Plus } from 'lucide-react';
+import type { Category, Event, GeoPoint, MapViewport } from '../types/database';
 import { ASTANA_CENTER, isEventLiveNow, isWithinAstana } from '../utils/time';
 
 interface AstanaLeafletMapProps {
@@ -9,181 +12,273 @@ interface AstanaLeafletMapProps {
   categories?: Category[];
   selectedEventId?: string | null;
   onSelectEvent?: (eventId: string) => void;
-  center?: [number, number];
+  center?: GeoPoint;
   zoom?: number;
-  userPosition?: [number, number] | null;
-  pickerPosition?: [number, number];
+  userPosition?: GeoPoint | null;
+  focusPosition?: GeoPoint | null;
+  onViewportChange?: (viewport: MapViewport) => void;
+  onLocate?: () => void;
+  locating?: boolean;
+  locateLabel?: string;
+  zoomInLabel?: string;
+  zoomOutLabel?: string;
+  pickerPosition?: GeoPoint;
   onPickLocation?: (lat: number, lng: number) => void;
   className?: string;
 }
 
-export const AstanaLeafletMap: React.FC<AstanaLeafletMapProps> = ({
-  mode,
-  events = [],
-  categories = [],
-  selectedEventId,
-  onSelectEvent,
-  center = ASTANA_CENTER,
-  zoom = mode === 'main' ? 13 : 14,
-  userPosition,
-  pickerPosition,
-  onPickLocation,
-  className = 'w-full h-full',
-}) => {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const markersLayerRef = useRef<L.LayerGroup | null>(null);
-  const userLayerRef = useRef<L.LayerGroup | null>(null);
+let tilesBeforeWorker: Set<string> | undefined;
+
+function cacheTileAfterWorkerStarts({ tile }: L.TileEvent) {
+  const worker = navigator.serviceWorker;
+  if (!worker || worker.controller || !(tile instanceof HTMLImageElement)) return;
+
+  if (!tilesBeforeWorker) {
+    const urls = new Set<string>();
+    tilesBeforeWorker = urls;
+    worker.addEventListener('controllerchange', () => {
+      tilesBeforeWorker = undefined;
+      if (!worker.controller || !navigator.onLine) return;
+      for (const url of urls) void fetch(url, { mode: 'no-cors' }).catch(() => {});
+    }, { once: true });
+  }
+  if (tilesBeforeWorker.size < 32) tilesBeforeWorker.add(tile.src);
+}
+
+function pinIcon(emoji: string, color: string, live = false, selected = false) {
+  const container = document.createElement('div');
+  container.className = 'map-pin' + (live ? ' map-pin-live' : '') + (selected ? ' map-pin-selected' : '');
+  container.style.setProperty('--pin-accent', color);
+  const label = document.createElement('span');
+  label.className = 'map-pin-face';
+  label.setAttribute('aria-hidden', 'true');
+  label.textContent = emoji;
+  container.append(label);
+  return L.divIcon({ className: 'map-pin-marker', iconSize: [44, 48], iconAnchor: [22, 46], html: container });
+}
+
+function clusterIcon(cluster: { getChildCount: () => number }) {
+  const count = cluster.getChildCount();
+  const label = document.createElement('span');
+  label.className = 'map-cluster-face';
+  label.textContent = String(count);
+  return L.divIcon({
+    className: 'map-cluster' + (count >= 10 ? ' map-cluster-large' : ''),
+    iconSize: [48, 48],
+    iconAnchor: [24, 24],
+    html: label,
+  });
+}
+
+export function AstanaLeafletMap({
+  mode, events = [], categories = [], selectedEventId, onSelectEvent,
+  center = ASTANA_CENTER, zoom = mode === 'main' ? (window.matchMedia('(max-width: 1023px)').matches ? 12 : 13) : 14,
+  userPosition, focusPosition, onViewportChange,
+  pickerPosition, onPickLocation, onLocate, locating, locateLabel, zoomInLabel, zoomOutLabel, className = 'w-full h-full',
+}: AstanaLeafletMapProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<L.Map>(null);
+  const clustersRef = useRef<MarkerClusterGroup>(null);
+  const detailLayerRef = useRef<L.LayerGroup>(null);
+  const locationLayerRef = useRef<L.LayerGroup>(null);
+  const markersRef = useRef(new Map<string, { marker: L.Marker; iconKey: string }>());
+  const select = useEffectEvent((id: string) => onSelectEvent?.(id));
+  const changeViewport = useEffectEvent((map: L.Map) => {
+    const size = map.getSize();
+    if (mode !== 'main' || !onViewportChange || !size.x || !size.y || !containerRef.current?.clientWidth) return;
+    const bounds = map.getBounds();
+    const point = map.getCenter();
+    const west = Math.max(-180, bounds.getWest());
+    const east = Math.min(180, bounds.getEast());
+    if (west >= east) return;
+    onViewportChange({
+      center: [point.lat, point.lng],
+      zoom: map.getZoom(),
+      bounds: [west, bounds.getSouth(), east, bounds.getNorth()],
+    });
+  });
 
   useEffect(() => {
-    if (!containerRef.current || mapRef.current) return;
+    const container = containerRef.current;
+    if (!container) return;
 
-    const map = L.map(containerRef.current, {
+    const map = L.map(container, {
       center,
       zoom,
+      minZoom: 8,
       zoomControl: false,
       attributionControl: mode === 'main',
       dragging: mode !== 'mini',
       scrollWheelZoom: mode !== 'mini',
+      maxBounds: [[-85, -180], [85, 180]],
     });
-
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '© OSM',
-      maxZoom: 18,
-    }).addTo(map);
-
-    const markersLayer = L.layerGroup().addTo(map);
-    const userLayer = L.layerGroup().addTo(map);
-
     mapRef.current = map;
-    markersLayerRef.current = markersLayer;
-    userLayerRef.current = userLayer;
-
-    // Ensure proper sizing inside responsive containers
-    setTimeout(() => {
-      map.invalidateSize();
-    }, 120);
-
-    const resizeObserver = new ResizeObserver(() => {
-      map.invalidateSize();
+    const tiles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '© OpenStreetMap',
+      maxZoom: 18,
+      noWrap: true,
     });
-    resizeObserver.observe(containerRef.current);
+    if (mode === 'main') tiles.on('tileloadstart', cacheTileAfterWorkerStarts);
+    tiles.addTo(map);
+
+    if (mode === 'main') {
+      clustersRef.current = new MarkerClusterGroup({
+        maxClusterRadius: 54,
+        animate: !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+        showCoverageOnHover: false,
+        iconCreateFunction: clusterIcon,
+      });
+      map.addLayer(clustersRef.current as unknown as L.Layer);
+    } else {
+      detailLayerRef.current = L.layerGroup().addTo(map);
+    }
+    locationLayerRef.current = L.layerGroup().addTo(map);
+
+    const publish = () => changeViewport(map);
+    map.on('moveend', publish);
+    const resizeObserver = new ResizeObserver(() => {
+      if (!container.clientWidth || !container.clientHeight) return;
+      map.invalidateSize({ animate: false });
+      publish();
+    });
+    resizeObserver.observe(container);
+    publish();
 
     return () => {
       resizeObserver.disconnect();
       map.remove();
       mapRef.current = null;
-      markersLayerRef.current = null;
-      userLayerRef.current = null;
+      clustersRef.current = null;
+      detailLayerRef.current = null;
+      locationLayerRef.current = null;
+      markersRef.current.clear();
     };
-  }, []);
+  }, [mode]);
 
-  // Recenter when center changes in mini or user position
+  useEffect(() => {
+    if (mode === 'mini') mapRef.current?.setView(center, zoom, { animate: false });
+  }, [center, zoom, mode]);
+
   useEffect(() => {
     const map = mapRef.current;
-    if (!map) return;
-    if (mode === 'mini') {
-      map.setView(center, zoom, { animate: false });
+    if (mode === 'main' && focusPosition && map?.getSize().x) {
+      map.setView(focusPosition, Math.max(map.getZoom(), 13), {
+        animate: !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+      });
     }
-  }, [center[0], center[1], zoom, mode]);
+  }, [mode, focusPosition]);
 
-  // Picker click listener
   useEffect(() => {
     const map = mapRef.current;
     if (!map || mode !== 'picker' || !onPickLocation) return;
-
-    const handleClick = (e: L.LeafletMouseEvent) => {
-      const { lat, lng } = e.latlng;
-      onPickLocation(Number(lat.toFixed(5)), Number(lng.toFixed(5)));
-    };
+    const handleClick = ({ latlng }: L.LeafletMouseEvent) =>
+      onPickLocation(Number(latlng.lat.toFixed(5)), Number(latlng.lng.toFixed(5)));
     map.on('click', handleClick);
-    return () => {
-      map.off('click', handleClick);
-    };
+    return () => { map.off('click', handleClick); };
   }, [mode, onPickLocation]);
 
-  // Render event markers or picker marker
   useEffect(() => {
-    const layer = markersLayerRef.current;
+    const layer = detailLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
+    const position = mode === 'picker' ? pickerPosition : center;
+    if (!position) return;
+    const color = mode === 'picker' && !isWithinAstana(...position) ? '#EF4444' : '#4F46E5';
+    L.marker(position, { icon: pinIcon('📍', color) }).addTo(layer);
+  }, [mode, center, pickerPosition]);
 
-    if (mode === 'picker' && pickerPosition) {
-      const valid = isWithinAstana(pickerPosition[0], pickerPosition[1]);
-      const pinColor = valid ? '#4F46E5' : '#EF4444';
-      const icon = L.divIcon({
-        className: 'leaflet-div-icon',
-        iconSize: [36, 36],
-        iconAnchor: [18, 36],
-        html: `<div class="ryadom-pin" style="background:${pinColor};width:36px;height:36px;"><span class="ryadom-pin-inner" style="font-size:15px;">📍</span></div>`,
-      });
-      L.marker(pickerPosition, { icon }).addTo(layer);
-      return;
-    }
+  useEffect(() => {
+    const clusters = clustersRef.current;
+    if (!clusters) return;
 
-    if (mode === 'mini') {
-      const icon = L.divIcon({
-        className: 'leaflet-div-icon',
-        iconSize: [34, 34],
-        iconAnchor: [17, 34],
-        html: `<div class="ryadom-pin" style="background:#4F46E5;"><span class="ryadom-pin-inner">📍</span></div>`,
-      });
-      L.marker(center, { icon }).addTo(layer);
-      return;
-    }
-
-    // Main map: published events with category colors & live highlight
-    events.forEach((ev) => {
-      const cat = categories.find((c) => c.id === ev.category_id);
-      const color = cat?.color || '#4F46E5';
-      const emoji = cat?.icon || '📍';
-      const isLive = isEventLiveNow(ev.starts_at, ev.ends_at);
-      const isSelected = selectedEventId === ev.id;
-
-      const size = isLive ? 42 : isSelected ? 38 : 32;
-      const html = `
-        <div style="position:relative;width:${size}px;height:${size}px;">
-          ${isLive ? '<span class="ryadom-ping-ring"></span>' : ''}
-          <div class="ryadom-pin ${isLive ? 'ryadom-pin-live' : ''}" style="background:${isLive ? '#10B981' : color};width:${size}px;height:${size}px;${isSelected && !isLive ? 'border-color:#0F172A;transform:rotate(-45deg) scale(1.1);' : ''}">
-            <span class="ryadom-pin-inner">${emoji}</span>
-          </div>
-        </div>
-      `;
-
-      const icon = L.divIcon({
-        className: 'leaflet-div-icon',
-        iconSize: [size, size],
-        iconAnchor: [size / 2, size],
-        html,
-      });
-
-      const marker = L.marker([ev.lat, ev.lng], {
-        icon,
-        zIndexOffset: isLive ? 900 : isSelected ? 800 : 100,
-      });
-
-      if (onSelectEvent) {
-        marker.on('click', () => onSelectEvent(ev.id));
+    const markers = markersRef.current;
+    const positions = new Map(events.map((event) => [event.id, event]));
+    const removed: L.Marker[] = [];
+    for (const [id, entry] of markers) {
+      const event = positions.get(id);
+      const position = entry.marker.getLatLng();
+      if (!event || position.lat !== event.lat || position.lng !== event.lng) {
+        removed.push(entry.marker);
+        markers.delete(id);
       }
-      marker.addTo(layer);
-    });
-  }, [mode, events, categories, selectedEventId, pickerPosition, center, onSelectEvent]);
+    }
+    if (removed.length) clusters.removeLayers(removed);
 
-  // Render user position dot
+    const added: L.Marker[] = [];
+    const categoryById = new Map(categories.map((category) => [category.id, category]));
+    for (const event of events) {
+      const category = categoryById.get(event.category_id);
+      const live = isEventLiveNow(event.starts_at, event.ends_at);
+      const selected = selectedEventId === event.id;
+      const color = category?.color || '#4F46E5';
+      const emoji = category?.icon || '📍';
+      const iconKey = [emoji, color, live, selected].join('|');
+      const existing = markers.get(event.id);
+      if (existing?.iconKey === iconKey) continue;
+
+      const icon = pinIcon(emoji, color, live, selected);
+      if (existing) {
+        existing.marker.setIcon(icon);
+        existing.marker.setZIndexOffset(selected ? 500 : 0);
+        existing.iconKey = iconKey;
+      } else {
+        const marker = L.marker([event.lat, event.lng], {
+          icon, title: event.title, alt: event.title, zIndexOffset: selected ? 500 : 0,
+        });
+        marker.on('click', () => {
+          select(event.id);
+          const map = mapRef.current;
+          if (map && map.getSize().y > 360 && window.matchMedia('(max-width: 1023px)').matches) {
+            map.panInside(marker.getLatLng(), {
+              paddingTopLeft: [55, 148],
+              paddingBottomRight: [55, 165],
+              animate: !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+            });
+          }
+        });
+        markers.set(event.id, { marker, iconKey });
+        added.push(marker);
+      }
+    }
+    if (added.length) clusters.addLayers(added);
+  }, [events, categories, selectedEventId, mode]);
+
   useEffect(() => {
-    const layer = userLayerRef.current;
+    const layer = locationLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
-    if (mode === 'main' && userPosition) {
-      const icon = L.divIcon({
-        className: 'leaflet-div-icon',
-        iconSize: [18, 18],
-        iconAnchor: [9, 9],
-        html: `<div style="width:18px;height:18px;border-radius:9999px;background:#4F46E5;border:3px solid #fff;box-shadow:0 0 0 4px rgba(79,70,229,0.25);"></div>`,
-      });
-      L.marker(userPosition, { icon, zIndexOffset: 1000 }).addTo(layer);
-    }
+    if (mode !== 'main' || !userPosition) return;
+
+    const dot = document.createElement('div');
+    dot.className = 'w-[18px] h-[18px] rounded-full bg-indigo-600 border-[3px] border-white ring-4 ring-indigo-600/30';
+    L.marker(userPosition, {
+      icon: L.divIcon({ className: 'leaflet-div-icon', iconSize: [18, 18], iconAnchor: [9, 9], html: dot }),
+      interactive: false,
+      zIndexOffset: 1000,
+    }).addTo(layer);
   }, [mode, userPosition]);
 
-  return <div ref={containerRef} className={className} />;
-};
+  return (
+    <div className={'relative ' + className}>
+      <div ref={containerRef} className={'absolute inset-0' + (mode === 'main' ? ' city-map' : '')} />
+      {mode === 'main' && (
+        <div className="map-controls">
+          <div className="glass-panel map-zoom">
+            <button className="tap" type="button" onClick={() => mapRef.current?.zoomIn()} aria-label={zoomInLabel}>
+              <Plus size={20} />
+            </button>
+            <button className="tap" type="button" onClick={() => mapRef.current?.zoomOut()} aria-label={zoomOutLabel}>
+              <Minus size={20} />
+            </button>
+          </div>
+          {onLocate && (
+            <button type="button" onClick={onLocate} disabled={locating} aria-busy={locating}
+              aria-label={locateLabel} title={locateLabel} className="tap glass-panel map-locate">
+              <LocateFixed size={20} className={locating ? 'animate-pulse' : undefined} />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

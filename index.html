@@ -2,7 +2,7 @@
 <html lang="ru">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Рядом — Карта мероприятий Астаны</title>
     <meta name="description" content="Интерактивная PWA-карта локальных бесплатных и городских мероприятий Астаны в часовом поясе Asia/Almaty." />
     <meta property="og:title" content="Рядом — Карта мероприятий Астаны" />
@@ -19,9 +19,54 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <script>
+      (() => {
+        const reloadKey = 'ryadom:asset-reload';
+        let retrying = false;
+
+        function reloadForAssetError() {
+          if (retrying || !navigator.onLine) return;
+          try {
+            const lastReload = Number(sessionStorage.getItem(reloadKey));
+            if (Date.now() - lastReload < 30000) return;
+            sessionStorage.setItem(reloadKey, String(Date.now()));
+          } catch {
+            return;
+          }
+          retrying = true;
+          const workers = navigator.serviceWorker;
+          const update = workers?.getRegistration().then(registration => registration?.update()).then(registration => {
+            if (registration?.installing || registration?.waiting) {
+              return new Promise(resolve => workers.addEventListener('controllerchange', resolve, { once: true }));
+            }
+          }).catch(() => {});
+          Promise.race([update, new Promise(resolve => setTimeout(resolve, 1700))]).then(() => location.reload());
+        }
+
+        addEventListener('error', event => {
+          const module = event.target;
+          if (!(module instanceof HTMLScriptElement) || module.type !== 'module'
+            || !module.src.startsWith(location.origin + '/assets/')) return;
+          document.getElementById('app-startup-error')?.removeAttribute('hidden');
+          reloadForAssetError();
+        }, true);
+
+        addEventListener('vite:preloadError', event => {
+          if (/dynamically imported module|module script failed|Unable to preload CSS/i.test(event.payload?.message ?? '')) {
+            reloadForAssetError();
+          }
+        });
+      })();
+    </script>
+    <script id="telegram-web-app-sdk" src="https://telegram.org/js/telegram-web-app.js" async></script>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="app-startup-error" class="app-startup-error" role="alert" hidden>
+        <p>Не удалось загрузить приложение.</p>
+        <a class="app-soft-button" href="">Повторить</a>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

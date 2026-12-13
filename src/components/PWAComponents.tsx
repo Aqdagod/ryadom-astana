@@ -58,17 +58,17 @@ export const PWAInstallButton: React.FC<{ lang?: 'ru' | 'kz' }> = ({ lang = 'ru'
   return null;
 };
 
-export const OfflineIndicator: React.FC<{ lang?: 'ru' | 'kz' }> = ({ lang = 'ru' }) => {
+export const OfflineIndicator: React.FC<{ lang?: 'ru' | 'kz'; hasCachedEvents: boolean }> = ({ lang = 'ru', hasCachedEvents }) => {
   const isOnline = useOnlineStatus();
   if (isOnline) return null;
 
   return (
-    <div className="mx-3 mt-1 mb-1 flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm">
+    <div className="mx-3 mt-1 mb-1 flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm" role="status">
       <WifiOff className="w-3.5 h-3.5" />
       <span>
-        {lang === 'kz'
-          ? 'Офлайн режим — кэштелген деректер қолданылуда'
-          : 'Офлайн-режим — используются кэшированные данные'}
+        {hasCachedEvents
+          ? (lang === 'kz' ? 'Офлайн режим. Соңғы сақталған оқиғалар көрсетілуде.' : 'Офлайн-режим. Показаны последние сохранённые события.')
+          : (lang === 'kz' ? 'Интернет байланысы жоқ.' : 'Нет подключения к интернету.')}
       </span>
     </div>
   );

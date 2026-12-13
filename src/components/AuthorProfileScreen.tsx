@@ -1,10 +1,11 @@
+import { EventPoster } from './EventPoster';
 import React from 'react';
-import { Category, Event, User } from '../types/database';
+import { Category, Event, PublicAuthor } from '../types/database';
 import { Lang, TRANSLATIONS } from '../i18n/translations';
 import { formatAlmatyDateTime } from '../utils/time';
 
 interface AuthorProfileScreenProps {
-  author: User;
+  author: PublicAuthor;
   events: Event[];
   categories: Category[];
   lang: Lang;
@@ -54,7 +55,7 @@ export const AuthorProfileScreen: React.FC<AuthorProfileScreenProps> = ({
             </div>
             <h1 className="text-2xl font-extrabold text-slate-900 mt-4">{author.name}</h1>
             <p className="text-sm text-slate-500 mt-1">
-              {(lang === 'kz' ? author.bio_kz : author.bio_ru) || 'Организатор мероприятий · Астана'}
+              {lang === 'kz' ? 'Іс-шара ұйымдастырушысы · Астана' : 'Организатор мероприятий · Астана'}
             </p>
 
             <div className="flex gap-3 mt-5 w-full">
@@ -95,19 +96,13 @@ export const AuthorProfileScreen: React.FC<AuthorProfileScreenProps> = ({
                     onClick={() => onSelectEvent(ev.id)}
                     className="bg-white rounded-2xl overflow-hidden border border-slate-100 shadow-sm cursor-pointer hover:border-indigo-200 transition"
                   >
-                    <div
-                      className="h-24 relative flex items-center justify-center text-4xl"
-                      style={{
-                        background: ev.poster_gradient || 'linear-gradient(135deg,#4F46E5,#7C3AED)',
-                      }}
-                    >
-                      {cat?.icon}
+                    <EventPoster event={ev} category={cat}>
                       {cat && (
                         <span className="absolute top-3 left-3 text-[11px] font-semibold bg-white/90 text-indigo-600 px-2.5 py-1 rounded-full">
                           {lang === 'kz' ? cat.name_kz : cat.name_ru}
                         </span>
                       )}
-                    </div>
+                    </EventPoster>
                     <div className="p-3.5">
                       <p className="text-sm font-bold text-slate-900">{ev.title}</p>
                       <p className="text-xs text-slate-500 mt-1">

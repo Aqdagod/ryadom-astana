@@ -1,4 +1,5 @@
-import React from 'react';
+import { Bookmark, CalendarDays, ChevronRight, CircleHelp, Settings2, ShieldCheck } from 'lucide-react';
+import React, { useState } from 'react';
 import { AppScreen, Notification, User, UserRole } from '../types/database';
 import { Lang, TRANSLATIONS } from '../i18n/translations';
 import { formatAlmatyDateTime } from '../utils/time';
@@ -12,6 +13,7 @@ interface ProfileScreenProps {
   onNavigate: (screen: AppScreen) => void;
   onOpenAuth: () => void;
   onLogout: () => void;
+  onDeleteAccount: () => Promise<string | undefined>;
   onMarkNotificationsRead: () => void;
   onSelectEvent: (eventId: string) => void;
 }
@@ -24,27 +26,40 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   onNavigate,
   onOpenAuth,
   onLogout,
+  onDeleteAccount,
   onMarkNotificationsRead,
   onSelectEvent,
 }) => {
   const t = TRANSLATIONS[lang];
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const unreadCount = notifications.filter((n) => !n.is_read).length;
+  const deleteLabel = lang === 'kz' ? 'Аккаунтты жою' : 'Удалить аккаунт';
+
+  const deleteAccount = async () => {
+    setDeleting(true);
+    setDeleteError(null);
+    const error = await onDeleteAccount();
+    setDeleting(false);
+    if (error) setDeleteError(error);
+  };
 
   return (
-    <div className="flex-1 flex flex-col bg-[#F8FAFC] overflow-hidden">
-      <header className="bg-white px-5 pt-3 lg:pt-4 pb-4 border-b border-slate-200 flex-none">
+    <div className="motion-screen flex-1 min-h-0 flex flex-col overflow-hidden">
+      <header className="app-screen-header px-5 pt-3 lg:pt-4 pb-4 border-b border-slate-200 flex-none">
         <div className="max-w-3xl mx-auto flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="w-12 h-12 rounded-full bg-indigo-600 text-white font-bold text-base flex items-center justify-center shadow-sm">
               {user ? user.avatar_initials : 'Г'}
             </div>
             <div>
-              <h1 className="text-lg font-bold text-slate-900 leading-tight">
+              <h1 className="brand-title">
                 {user ? user.name : t.roles.guest}
               </h1>
               <p className="text-xs text-slate-500">
                 {user
-                  ? `tg_id: ${user.telegram_id} · ${t.roles[role]}`
+                  ? `Telegram ID: ${user.telegram_id} · ${t.roles[role]}`
                   : lang === 'kz'
                   ? 'Кіру жасалмаған'
                   : 'Вход не выполнен'}
@@ -54,14 +69,15 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           {!user ? (
             <button
               onClick={onOpenAuth}
-              className="px-3.5 h-9 rounded-xl bg-indigo-600 text-white text-xs font-semibold cursor-pointer"
+              className="app-solid-button"
             >
               {lang === 'kz' ? 'Кіру' : 'Войти'}
             </button>
           ) : (
             <button
+              type="button"
               onClick={onLogout}
-              className="px-3 h-9 rounded-xl border border-slate-300 text-slate-600 text-xs font-semibold cursor-pointer"
+              className="tap px-3 rounded-xl border border-slate-300 text-slate-600 text-xs font-semibold cursor-pointer"
             >
               {lang === 'kz' ? 'Шығу' : 'Выйти'}
             </button>
@@ -69,16 +85,15 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
         </div>
       </header>
 
-      <main className="flex-1 overflow-y-auto no-sb px-4 py-4 lg:px-6 lg:py-6">
+      <main className="flex-1 min-h-0 overflow-y-auto overscroll-contain no-sb px-4 py-4 lg:px-6 lg:py-6">
         <div className="max-w-3xl mx-auto space-y-4">
-        {/* Quick navigation sections including RLS test links */}
-        <section className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 shadow-sm overflow-hidden">
+        <section className="app-cabinet-card bg-white border divide-y divide-slate-100 shadow-sm overflow-hidden">
           <button
             onClick={() => onNavigate('my_events')}
             className="w-full flex items-center justify-between px-4 py-3.5 text-left hover:bg-slate-50 cursor-pointer"
           >
             <div className="flex items-center gap-3">
-              <span className="text-lg">🗂</span>
+              <CalendarDays size={19} className="text-indigo-700" />
               <div>
                 <p className="text-sm font-semibold text-slate-900">{t.myEvents.title}</p>
                 <p className="text-[11px] text-slate-500">
@@ -86,7 +101,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 </p>
               </div>
             </div>
-            <span className="text-slate-400">›</span>
+            <ChevronRight size={17} className="text-slate-600" />
           </button>
 
           <button
@@ -94,7 +109,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             className="w-full flex items-center justify-between px-4 py-3.5 text-left hover:bg-slate-50 cursor-pointer"
           >
             <div className="flex items-center gap-3">
-              <span className="text-lg">★</span>
+              <Bookmark size={19} className="text-indigo-700" />
               <div>
                 <p className="text-sm font-semibold text-slate-900">{t.mySaved.title}</p>
                 <p className="text-[11px] text-slate-500">
@@ -102,71 +117,41 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 </p>
               </div>
             </div>
-            <span className="text-slate-400">›</span>
+            <ChevronRight size={17} className="text-slate-600" />
           </button>
 
-          <button
-            onClick={() => onNavigate('moderation')}
-            className="w-full flex items-center justify-between px-4 py-3.5 text-left hover:bg-slate-50 cursor-pointer"
-          >
-            <div className="flex items-center gap-3">
-              <span className="text-lg">🛡</span>
-              <div>
-                <p className="text-sm font-semibold text-slate-900">{t.moderation.title}</p>
-                <p className="text-[11px] text-slate-500">
-                  {role === 'moderator' || role === 'admin'
-                    ? lang === 'kz'
-                      ? 'Рұқсат бар'
-                      : 'Доступ открыт'
-                    : lang === 'kz'
-                    ? 'RLS: 403 тексерісі'
-                    : 'Требуется роль Модератор (проверка RLS)'}
-                </p>
-              </div>
-            </div>
-            <span className="text-slate-400">›</span>
-          </button>
-
-          <button
-            onClick={() => onNavigate('admin')}
-            className="w-full flex items-center justify-between px-4 py-3.5 text-left hover:bg-slate-50 cursor-pointer"
-          >
-            <div className="flex items-center gap-3">
-              <span className="text-lg">📡</span>
-              <div>
-                <p className="text-sm font-semibold text-slate-900">{t.admin.title}</p>
-                <p className="text-[11px] text-slate-500">
-                  {role === 'admin'
-                    ? lang === 'kz'
-                      ? 'Рұқсат бар'
-                      : 'Источники, категории, роли'
-                    : lang === 'kz'
-                    ? 'RLS: 403 тексерісі'
-                    : 'Требуется роль Админ (проверка RLS)'}
-                </p>
-              </div>
-            </div>
-            <span className="text-slate-400">›</span>
-          </button>
+          {role === 'moderator' && <button type="button" onClick={() => onNavigate('moderation')}
+            className="w-full flex items-center justify-between gap-2 px-4 py-3.5 text-left hover:bg-slate-50 cursor-pointer">
+            <span className="flex items-center gap-3 text-sm font-semibold text-slate-900">
+              <ShieldCheck size={19} className="text-indigo-700" />{t.moderation.title}
+            </span>
+            <ChevronRight size={17} className="text-slate-600" />
+          </button>}
+          {role === 'admin' && <button type="button" onClick={() => onNavigate('admin')}
+            className="w-full flex items-center justify-between gap-2 px-4 py-3.5 text-left hover:bg-slate-50 cursor-pointer">
+            <span className="flex items-center gap-3 text-sm font-semibold text-slate-900">
+              <Settings2 size={19} className="text-indigo-700" />{t.admin.title}
+            </span>
+            <ChevronRight size={17} className="text-slate-600" />
+          </button>}
 
           <button
             onClick={() => onNavigate('system_states')}
             className="w-full flex items-center justify-between px-4 py-3.5 text-left hover:bg-slate-50 cursor-pointer"
           >
             <div className="flex items-center gap-3">
-              <span className="text-lg">🧩</span>
+              <CircleHelp size={19} className="text-indigo-700" />
               <div>
                 <p className="text-sm font-semibold text-slate-900">{t.states.title}</p>
                 <p className="text-[11px] text-slate-500">
-                  Экран 12 · F-04, F-06, F-48 (403)
+                  {lang === 'kz' ? 'Афиша және офлайн режим' : 'Афиша и офлайн-режим'}
                 </p>
               </div>
             </div>
-            <span className="text-slate-400">›</span>
+            <ChevronRight size={17} className="text-slate-600" />
           </button>
         </section>
 
-        {/* PWA Install card */}
         <div className="bg-indigo-50 rounded-2xl border border-indigo-100 p-3.5 flex items-center justify-between gap-2">
           <div>
             <p className="text-xs font-bold text-indigo-900">
@@ -179,7 +164,6 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           <PWAInstallButton lang={lang} />
         </div>
 
-        {/* Notifications */}
         <section>
           <div className="flex items-center justify-between mb-2">
             <h2 className="text-xs font-bold text-slate-500 uppercase tracking-wide">
@@ -196,7 +180,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           </div>
           <div className="space-y-2">
             {notifications.length === 0 ? (
-              <div className="bg-white rounded-2xl border border-slate-200 p-4 text-center text-xs text-slate-400">
+              <div className="app-cabinet-card bg-white border p-4 text-center text-xs text-slate-600">
                 {lang === 'kz' ? 'Жаңа хабарламалар жоқ' : 'Уведомлений пока нет'}
               </div>
             ) : (
@@ -216,7 +200,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                   <p className="text-[11px] text-slate-600 mt-0.5">
                     {lang === 'kz' ? n.body_kz : n.body_ru}
                   </p>
-                  <p className="text-[10px] text-slate-400 mt-1">
+                  <p className="text-[10px] text-slate-600 mt-1">
                     {formatAlmatyDateTime(n.created_at, lang)}
                   </p>
                 </div>
@@ -224,6 +208,36 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             )}
           </div>
         </section>
+
+        {user && (
+          <section className="rounded-2xl bg-white border border-slate-200 p-4">
+            {confirmDelete ? (
+              <>
+                <p className="text-sm text-slate-800">
+                  {lang === 'kz'
+                    ? 'Аккаунтыңыз дереу жойылады. Оқиғалар тарихында есіміңіз жасырылып көрсетіледі.'
+                    : 'Вход будет закрыт сразу. Имя в истории событий будет обезличено.'}
+                </p>
+                {deleteError && <p role="alert" className="mt-2 text-sm text-red-700">{deleteError}</p>}
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button type="button" onClick={() => void deleteAccount()} disabled={deleting}
+                    className="tap rounded-xl bg-red-600 px-4 text-sm font-semibold text-white disabled:opacity-50">
+                    {deleteLabel}
+                  </button>
+                  <button type="button" onClick={() => setConfirmDelete(false)} disabled={deleting}
+                    className="tap rounded-xl border border-slate-200 px-4 text-sm font-semibold text-slate-700">
+                    {lang === 'kz' ? 'Бас тарту' : 'Отмена'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <button type="button" onClick={() => { setDeleteError(null); setConfirmDelete(true); }}
+                className="tap text-sm font-semibold text-red-700">
+                {deleteLabel}
+              </button>
+            )}
+          </section>
+        )}
         </div>
       </main>
     </div>

@@ -1,219 +1,213 @@
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { isAuthError, type AuthError } from 'npm:@supabase/supabase-js@2.120.0';
+import { enforceRequestLimit, requestIdentity } from '../_shared/data-api.ts';
+import {
+  issueTelegramSession, TelegramAccountBlocked, telegramAuthClients, telegramDisplayName, widgetKey,
+} from '../_shared/telegram-auth.ts';
+import { newWebToken, openWebSession, webBrowserKeyHash, webTokenPattern } from '../_shared/web-login.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Access-Control-Expose-Headers': 'Retry-After',
 };
 
-interface TelegramAuthPayload {
-  id: number | string;
-  first_name?: string;
-  last_name?: string;
-  username?: string;
-  photo_url?: string;
-  auth_date: number | string;
-  hash: string;
-}
+const widgetKeys = ['id', 'first_name', 'last_name', 'username', 'photo_url', 'auth_date', 'hash'];
+const MAX_AUTH_AGE_SECONDS = 5 * 60;
+const MAX_FUTURE_SKEW_SECONDS = 30;
+const encoder = new TextEncoder();
+const hmac = { name: 'HMAC', hash: 'SHA-256' };
 
-function toHex(buffer: ArrayBuffer): string {
-  return Array.from(new Uint8Array(buffer))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
-
-function timingSafeEqualHex(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
-}
-
-async function verifyTelegramSignature(
-  payload: TelegramAuthPayload,
-  botToken: string
-): Promise<boolean> {
-  const entries = Object.entries(payload)
-    .filter(([key, val]) => key !== 'hash' && val !== undefined && val !== null && val !== '')
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([key, val]) => `${key}=${val}`);
-
-  const dataCheckString = entries.join('\n');
-  const encoder = new TextEncoder();
-
-  const secretKeyRaw = await crypto.subtle.digest('SHA-256', encoder.encode(botToken));
-  const hmacKey = await crypto.subtle.importKey(
-    'raw',
-    secretKeyRaw,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
-
-  const signature = await crypto.subtle.sign('HMAC', hmacKey, encoder.encode(dataCheckString));
-  const expectedHex = toHex(signature);
-  return timingSafeEqualHex(expectedHex, String(payload.hash).toLowerCase());
-}
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
+function jsonResponse(body: unknown, status = 200, headers: HeadersInit = {}) {
+  return Response.json(body, {
     status,
-    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    headers: { ...corsHeaders, 'Cache-Control': 'no-store', ...headers },
   });
 }
 
-Deno.serve(async (req: Request) => {
-  if (req.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders });
+function authFailure(error: AuthError | null) {
+  if (error?.status === 429) {
+    return jsonResponse({ code: 'RATE_LIMIT_EXCEEDED', message: 'Слишком много запросов' }, 429);
+  }
+  if (error?.status === 401 || error?.code === 'otp_expired') {
+    return jsonResponse({ code: 'SESSION_EXPIRED', message: 'Войдите через Telegram повторно' }, 401);
+  }
+  if (error?.status === 403 || error?.code === 'user_banned') {
+    return jsonResponse({ code: 'FORBIDDEN', message: 'Недостаточно прав' }, 403);
+  }
+  return jsonResponse({ code: 'SERVICE_UNAVAILABLE', message: 'Вход временно недоступен' }, 503);
+}
+
+function parseSignature(hash: unknown) {
+  if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/i.test(hash)) return null;
+  return Uint8Array.from(hash.match(/../g)!, (pair) => Number.parseInt(pair, 16));
+}
+
+function isTelegramId(id: unknown): id is string | number {
+  return (typeof id === 'string' || typeof id === 'number')
+    && /^[1-9][0-9]{0,15}$/.test(String(id)) && Number.isSafeInteger(Number(id));
+}
+
+function isAuthDate(date: unknown): date is string | number {
+  return (typeof date === 'string' || typeof date === 'number')
+    && /^[1-9][0-9]{0,12}$/.test(String(date));
+}
+
+function telegramProof(telegramId: string | number, authDate: string | number, firstName: unknown, lastName: unknown,
+  signature: Uint8Array<ArrayBuffer>, signedData: string) {
+  const name = telegramDisplayName(firstName, lastName);
+  if (!name) return null;
+  return {
+    telegramId: String(telegramId),
+    authDate: Number(authDate),
+    name,
+    signature,
+    signedData,
+  };
+}
+
+function parseWidgetPayload(body: Record<string, unknown>) {
+  if (Object.keys(body).some((key) => !widgetKeys.includes(key))) return null;
+
+  const { id, auth_date, hash } = body;
+  const signature = parseSignature(hash);
+  if (!isTelegramId(id) || !isAuthDate(auth_date) || !signature) return null;
+
+  const fields: Record<string, string> = { id: String(id), auth_date: String(auth_date) };
+  for (const key of ['first_name', 'last_name', 'username', 'photo_url']) {
+    const value = body[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value !== 'string' || value.length > 2048 || /[\r\n\u0000]/.test(value)) return null;
+    fields[key] = value;
   }
 
-  if (req.method !== 'POST') {
-    return jsonResponse({ code: 'METHOD_NOT_ALLOWED', message: 'Use POST' }, 405);
+  const signedData = Object.keys(fields).sort().map((key) => key + '=' + fields[key]).join('\n');
+  return telegramProof(id, auth_date, fields.first_name, fields.last_name, signature, signedData);
+}
+
+function parseMiniAppPayload(initData: unknown) {
+  if (typeof initData !== 'string' || !initData || initData.length > 16_384) return null;
+  const params = new URLSearchParams(initData);
+  const keys = [...params.keys()];
+  if (new Set(keys).size !== keys.length || [...params].some(([key, value]) =>
+    !/^[a-z][a-z0-9_]*$/.test(key) || /[\r\n\u0000]/.test(value))) return null;
+
+  const signature = parseSignature(params.get('hash'));
+  const authDate = params.get('auth_date');
+  const rawUser = params.get('user');
+  if (!signature || !isAuthDate(authDate) || !rawUser) return null;
+
+  let user: unknown;
+  try { user = JSON.parse(rawUser); }
+  catch { return null; }
+  if (!user || typeof user !== 'object' || Array.isArray(user)) return null;
+  const { id, first_name, last_name } = user as Record<string, unknown>;
+  if (typeof id !== 'number' || !isTelegramId(id)) return null;
+
+  params.delete('hash');
+  params.sort();
+  const signedData = [...params].map(([key, value]) => key + '=' + value).join('\n');
+  return telegramProof(id, authDate, first_name, last_name, signature, signedData);
+}
+
+async function miniAppKey(botToken: string) {
+  const seed = await crypto.subtle.importKey('raw', encoder.encode('WebAppData'), hmac, false, ['sign']);
+  const secret = await crypto.subtle.sign('HMAC', seed, encoder.encode(botToken));
+  return crypto.subtle.importKey('raw', secret, hmac, false, ['verify']);
+}
+
+async function handleWebLogin(input: Record<string, unknown>, admin: ReturnType<typeof telegramAuthClients>['admin'], botToken: string) {
+  if (input.action === 'init_web_login') {
+    const bot = Deno.env.get('TELEGRAM_BOT_USERNAME') || 'ryadom_astana_bot';
+    if (!/^[A-Za-z0-9_]{5,32}$/.test(bot)) return authFailure(null);
+    const token = newWebToken();
+    const browser_key = newWebToken();
+    const result = await admin.from('web_login_sessions').insert({
+      token, browser_key_hash: await webBrowserKeyHash(browser_key),
+    });
+    if (result.error) return authFailure(null);
+    return jsonResponse({ token, browser_key, bot_url: 'https://t.me/' + bot + '?start=web_' + token });
   }
+
+  const { token, browser_key } = input;
+  if (typeof token !== 'string' || !webTokenPattern.test(token)
+    || typeof browser_key !== 'string' || !webTokenPattern.test(browser_key)) {
+    return jsonResponse({ code: 'VALIDATION_FAILED', message: 'Неверные данные входа' }, 400);
+  }
+
+  const { data, error } = await admin.rpc('consume_web_login', { p_token: token, p_browser_key_hash: await webBrowserKeyHash(browser_key) });
+  if (error) return authFailure(null);
+  if (data?.status === 'pending') return jsonResponse({ status: 'pending' });
+  if (data?.status === 'expired') return jsonResponse({ code: 'SESSION_EXPIRED', message: 'Ссылка для входа больше не действует' }, 401);
+  if (data?.status === 'blocked') return jsonResponse({ code: 'USER_DEACTIVATED', message: 'Аккаунт заблокирован' }, 403);
+  if (data?.status !== 'confirmed' || typeof data.session_token !== 'string') return authFailure(null);
+  return jsonResponse(await openWebSession(data.session_token, token, botToken));
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
+  if (req.method !== 'POST') return jsonResponse({ code: 'METHOD_NOT_ALLOWED' }, 405, { Allow: 'POST, OPTIONS' });
 
   try {
-    const botToken = Deno.env.get('TELEGRAM_BOT_TOKEN');
-    const supabaseUrl = Deno.env.get('SUPABASE_URL');
-    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
-    const anonKey = Deno.env.get('SUPABASE_ANON_KEY');
-
-    if (!botToken || !supabaseUrl || !serviceRoleKey || !anonKey) {
-      return jsonResponse({ code: 'SERVICE_UNAVAILABLE', message: 'Missing server secrets' }, 503);
+    const identity = await requestIdentity(req);
+    const limited = await enforceRequestLimit(req, identity.userId);
+    if (limited) return limited;
+    const body: unknown = await req.json().catch(() => null);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return jsonResponse({ code: 'VALIDATION_FAILED', message: 'Неверный формат запроса' }, 400);
     }
+    const input = body as Record<string, unknown>;
 
-    const payload = (await req.json()) as TelegramAuthPayload;
-    if (!payload?.id || !payload?.auth_date || !payload?.hash) {
-      return jsonResponse(
-        { code: 'VALIDATION_FAILED', message: 'Missing Telegram auth fields (id, auth_date, hash)' },
-        400
-      );
+    const { admin, sessionClient } = telegramAuthClients();
+    const fromMiniApp = 'initData' in input;
+    if (input.action === 'init_web_login' || input.action === 'poll_web_login') {
+      const botToken = Deno.env.get('TELEGRAM_BOT_TOKEN');
+      return botToken ? await handleWebLogin(input, admin, botToken) : authFailure(null);
     }
-
-    const authAgeSec = Math.floor(Date.now() / 1000) - Number(payload.auth_date);
-    if (!Number.isFinite(authAgeSec) || authAgeSec > 86400 || authAgeSec < -300) {
-      return jsonResponse({ code: 'SESSION_EXPIRED', message: 'Telegram auth_date expired' }, 401);
-    }
-
-    const valid = await verifyTelegramSignature(payload, botToken);
-    if (!valid) {
-      return jsonResponse({ code: 'UNAUTHORIZED', message: 'Invalid Telegram HMAC signature' }, 401);
-    }
-
-    const telegramId = String(payload.id);
-    const fullName = [payload.first_name, payload.last_name].filter(Boolean).join(' ').trim() || `User ${telegramId}`;
-    const username = payload.username ? (payload.username.startsWith('@') ? payload.username : `@${payload.username}`) : null;
-    const initials = fullName
-      .split(/\s+/)
-      .map((p) => p[0]?.toUpperCase() || '')
-      .join('')
-      .slice(0, 2) || 'TG';
-    const syntheticEmail = `tg_${telegramId}@telegram.ryadom.local`;
-
-    const adminClient = createClient(supabaseUrl, serviceRoleKey, {
-      auth: { autoRefreshToken: false, persistSession: false },
-    });
-
-    const { data: existingProfile, error: profileReadErr } = await adminClient
-      .from('users')
-      .select('*')
-      .eq('telegram_id', telegramId)
-      .maybeSingle();
-
-    if (profileReadErr) {
-      return jsonResponse({ code: 'INTERNAL_ERROR', message: profileReadErr.message }, 500);
-    }
-
-    if (existingProfile?.is_blocked) {
-      return jsonResponse(
-        { code: 'USER_DEACTIVATED', message: 'Аккаунт заблокирован администратором' },
-        403
-      );
-    }
-
-    let authUserId = existingProfile?.id as string | undefined;
-
-    if (!authUserId) {
-      const { data: createdAuth, error: createAuthErr } = await adminClient.auth.admin.createUser({
-        email: syntheticEmail,
-        email_confirm: true,
-        user_metadata: { telegram_id: telegramId, name: fullName, username },
-      });
-
-      if (createAuthErr) {
-        const { data: linkProbe } = await adminClient.auth.admin.generateLink({
-          type: 'magiclink',
-          email: syntheticEmail,
-        });
-        authUserId = linkProbe?.user?.id;
-        if (!authUserId) {
-          return jsonResponse({ code: 'INTERNAL_ERROR', message: createAuthErr.message }, 500);
-        }
-      } else {
-        authUserId = createdAuth.user.id;
+    if (input.action === 'delete-account' && !fromMiniApp) {
+      if (!identity.userId) return jsonResponse({ code: 'UNAUTHORIZED', message: 'Требуется вход' }, 401);
+      const { data, error } = await sessionClient.auth.getUser(identity.bearer);
+      if (error?.status && (error.status === 429 || error.status >= 500)) return authFailure(error);
+      if (data.user?.id !== identity.userId) {
+        return jsonResponse({ code: 'UNAUTHORIZED', message: 'Сессия недействительна' }, 401);
       }
+
+      const deletion = await admin.rpc('anonymize_telegram_account', { p_user_id: identity.userId });
+      if (deletion.error?.code === 'PT401') {
+        return jsonResponse({ code: 'UNAUTHORIZED', message: 'Сессия недействительна' }, 401);
+      }
+      if (deletion.error?.code === 'PT403') {
+        return jsonResponse({ code: 'FORBIDDEN', message: 'Профиль недоступен' }, 403);
+      }
+      if (deletion.error) {
+        return jsonResponse({ code: 'SERVICE_UNAVAILABLE', message: 'Удаление аккаунта временно недоступно' }, 503);
+      }
+      return jsonResponse({ deleted: true });
     }
 
-    const { data: userRow, error: upsertErr } = await adminClient
-      .from('users')
-      .upsert(
-        {
-          id: authUserId,
-          telegram_id: telegramId,
-          name: fullName,
-          username,
-          avatar_initials: initials,
-          role: existingProfile?.role || 'user',
-          is_blocked: false,
-        },
-        { onConflict: 'telegram_id' }
-      )
-      .select('*')
-      .single();
-
-    if (upsertErr) {
-      return jsonResponse({ code: 'INTERNAL_ERROR', message: upsertErr.message }, 500);
+    const proof = fromMiniApp
+      ? Object.keys(input).length === 1 ? parseMiniAppPayload(input.initData) : null
+      : parseWidgetPayload(input);
+    if (!proof) return jsonResponse({ code: 'VALIDATION_FAILED', message: 'Неверные данные Telegram' }, 400);
+    const age = Math.floor(Date.now() / 1000) - proof.authDate;
+    if (age > MAX_AUTH_AGE_SECONDS || age < -MAX_FUTURE_SKEW_SECONDS) {
+      return jsonResponse({ code: 'SESSION_EXPIRED', message: 'Подтверждение Telegram истекло' }, 401);
     }
 
-    const { data: linkData, error: linkErr } = await adminClient.auth.admin.generateLink({
-      type: 'magiclink',
-      email: syntheticEmail,
-    });
-
-    if (linkErr || !linkData?.properties?.hashed_token) {
-      return jsonResponse(
-        { code: 'INTERNAL_ERROR', message: linkErr?.message || 'Failed to generate JWT link' },
-        500
-      );
+    const botToken = Deno.env.get('TELEGRAM_BOT_TOKEN');
+    if (!botToken) return authFailure(null);
+    const key = await widgetKey(botToken);
+    const verificationKey = fromMiniApp ? await miniAppKey(botToken) : key;
+    if (!await crypto.subtle.verify('HMAC', verificationKey, proof.signature, encoder.encode(proof.signedData))) {
+      return jsonResponse({ code: 'UNAUTHORIZED', message: 'Неверная подпись Telegram' }, 401);
     }
 
-    const anonClient = createClient(supabaseUrl, anonKey, {
-      auth: { autoRefreshToken: false, persistSession: false },
-    });
-
-    const { data: verified, error: verifyErr } = await anonClient.auth.verifyOtp({
-      token_hash: linkData.properties.hashed_token,
-      type: 'magiclink',
-    });
-
-    if (verifyErr || !verified.session) {
-      return jsonResponse(
-        { code: 'INTERNAL_ERROR', message: verifyErr?.message || 'Failed to issue JWT session' },
-        500
-      );
+    const { session } = await issueTelegramSession(admin, sessionClient, proof.telegramId, proof.name, key);
+    return jsonResponse(session);
+  } catch (error) {
+    if (error instanceof TelegramAccountBlocked) {
+      return jsonResponse({ code: 'USER_DEACTIVATED', message: 'Аккаунт заблокирован' }, 403);
     }
-
-    return jsonResponse({
-      access_token: verified.session.access_token,
-      refresh_token: verified.session.refresh_token,
-      session: verified.session,
-      user: userRow,
-    });
-  } catch (err) {
-    return jsonResponse(
-      { code: 'INTERNAL_ERROR', message: err instanceof Error ? err.message : 'Unexpected error' },
-      500
-    );
+    return authFailure(isAuthError(error) ? error : null);
   }
 });

@@ -1,1 +1,13 @@
-﻿project_id = "pkwgkfclziuhsosxddji"
+project_id = "pkwgkfclziuhsosxddji"
+
+[auth]
+enable_signup = false
+
+[functions.auth-telegram]
+verify_jwt = false
+
+[functions.notify-telegram]
+verify_jwt = false
+
+[functions.data-api]
+verify_jwt = false
