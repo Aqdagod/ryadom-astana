@@ -1,0 +1,57 @@
+name: Supabase database backup
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: supabase-db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    container: postgres:17-bookworm
+    steps:
+      - name: Install encryption tool
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends age
+
+      - name: Dump and encrypt database
+        shell: bash
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          SUPABASE_BACKUP_RECIPIENT: ${{ vars.SUPABASE_BACKUP_RECIPIENT }}
+          PGSSLMODE: require
+          PGCONNECT_TIMEOUT: '15'
+        run: |
+          set -euo pipefail
+          if [[ -z "$SUPABASE_DB_URL" || -z "$SUPABASE_BACKUP_RECIPIENT" ]]; then
+            echo '::error::Set SUPABASE_DB_URL and SUPABASE_BACKUP_RECIPIENT in repository settings.'
+            exit 1
+          fi
+
+          umask 077
+          dump="$(mktemp "$RUNNER_TEMP/supabase.XXXXXXXX")"
+          trap 'rm -f -- "$dump"' EXIT
+
+          pg_dump --no-password --lock-wait-timeout=30s --format=custom \
+            --file="$dump" --dbname="$SUPABASE_DB_URL"
+          pg_restore --list "$dump" > /dev/null
+          age --encrypt --recipient "$SUPABASE_BACKUP_RECIPIENT" \
+            --output "$RUNNER_TEMP/supabase.dump.age" "$dump"
+
+      - name: Upload encrypted backup
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: supabase-db-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/supabase.dump.age
+          retention-days: 14
+          if-no-files-found: error
+          compression-level: 0
